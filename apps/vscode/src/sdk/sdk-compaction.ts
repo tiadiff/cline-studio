@@ -17,12 +17,22 @@ import {
 	type SessionCompactionState,
 } from "@cline/core"
 import type { Message as SdkMessage, ModelInfo as SdkModelInfo } from "@cline/llms"
+import { estimateTokens } from "@cline/shared"
 import { Logger } from "@/shared/services/Logger"
 
 // When the active model does not declare a context window, fall back to a
 // conservative input budget so manual compaction still has a target to shrink
 // toward. Matches the CLI's FALLBACK_MANUAL_COMPACTION_MAX_INPUT_TOKENS.
 const FALLBACK_MANUAL_COMPACTION_MAX_INPUT_TOKENS = 64_000
+
+export interface OverflowCompactionContext {
+	/** Provider-reported total tokens in the rejected request (e.g. 55872). */
+	requestedTokens?: number
+	/** Provider-reported available context size (e.g. 49152). */
+	availableContextTokens?: number
+	/** Escalation level for consecutive overflow recoveries (0 = first, 1 = tighter, 2+ = emergency). */
+	aggressivenessLevel?: number
+}
 
 export interface CompactSessionMessagesInput {
 	/** Provider/model/compaction config for the active session. */
@@ -34,6 +44,12 @@ export interface CompactSessionMessagesInput {
 	sessionId: string
 	/** The conversation transcript to compact (SDK message shape). */
 	messages: SdkMessage[]
+	/**
+	 * When set, runs deterministic overflow-recovery compaction sized to fit
+	 * within the provider's real context limit (accounting for system prompt,
+	 * tool schemas, and tokenizer density).
+	 */
+	overflowContext?: OverflowCompactionContext
 	/**
 	 * Receives the SDK's compaction status notices (started/completed/skipped
 	 * with token + message counters) so the caller can drive progress UI.
@@ -59,7 +75,7 @@ export async function compactSessionMessages(input: CompactSessionMessagesInput)
 	}
 
 	const modelInfo: SdkModelInfo | undefined = input.config.knownModels?.[input.config.modelId]
-	const compactionModelInfo: SdkModelInfo = modelInfo
+	const baseCompactionModelInfo: SdkModelInfo = modelInfo
 		? {
 				...modelInfo,
 				id: modelInfo.id ?? input.config.modelId,
@@ -68,6 +84,53 @@ export async function compactSessionMessages(input: CompactSessionMessagesInput)
 				id: input.config.modelId,
 				maxInputTokens: FALLBACK_MANUAL_COMPACTION_MAX_INPUT_TOKENS,
 			}
+
+	const overflow = input.overflowContext
+	const availableContextTokens =
+		overflow?.availableContextTokens && overflow.availableContextTokens > 0
+			? overflow.availableContextTokens
+			: undefined
+	const compactionModelInfo: SdkModelInfo = availableContextTokens
+		? {
+				...baseCompactionModelInfo,
+				contextWindow: Math.min(
+					baseCompactionModelInfo.contextWindow ?? availableContextTokens,
+					availableContextTokens,
+				),
+				maxInputTokens: Math.min(
+					baseCompactionModelInfo.maxInputTokens ?? availableContextTokens,
+					availableContextTokens,
+				),
+			}
+		: baseCompactionModelInfo
+
+	// Manual/overflow compaction runs with empty systemPrompt/tools here, so
+	// requestOverheadTokens is 0. On context-window overflow, reserve generous
+	// headroom for system prompt + tool definitions + dense-tokenizer ratio so
+	// the compacted transcript actually fits below the provider's real limit.
+	let manualTargetRatio: number | undefined
+	if (overflow) {
+		const effectiveContext =
+			availableContextTokens ??
+			compactionModelInfo.maxInputTokens ??
+			compactionModelInfo.contextWindow ??
+			FALLBACK_MANUAL_COMPACTION_MAX_INPUT_TOKENS
+		const level = Math.max(0, overflow.aggressivenessLevel ?? 0)
+		const share = level === 0 ? 0.22 : level === 1 ? 0.12 : 0.06
+		const desiredMessageTokens = Math.max(1_000, Math.floor(effectiveContext * share))
+		let estimatedMessageTokens = 0
+		for (const msg of input.messages) {
+			try {
+				estimatedMessageTokens += estimateTokens(JSON.stringify(msg).length)
+			} catch {
+				estimatedMessageTokens += 1_000
+			}
+		}
+		manualTargetRatio = Math.min(0.45, Math.max(0.05, desiredMessageTokens / Math.max(1, estimatedMessageTokens)))
+		Logger.log(
+			`[SdkCompaction] Overflow recovery compaction (level=${level}): effectiveContext=${effectiveContext}, estMsgTokens=${estimatedMessageTokens}, desiredMsgTokens=${desiredMessageTokens}, targetRatio=${manualTargetRatio.toFixed(3)}`,
+		)
+	}
 
 	const compact = createContextCompactionPrepareTurn(
 		{
@@ -87,7 +150,10 @@ export async function compactSessionMessages(input: CompactSessionMessagesInput)
 			telemetry: input.config.telemetry,
 			sessionId: input.sessionId,
 		},
-		{ mode: "manual" },
+		{
+			mode: overflow ? "overflow_recovery" : "manual",
+			...(manualTargetRatio !== undefined ? { manualTargetRatio } : {}),
+		},
 	)
 	if (!compact) {
 		Logger.warn("[SdkCompaction] Compaction prepareTurn unavailable; skipping manual compaction")
@@ -109,6 +175,10 @@ export async function compactSessionMessages(input: CompactSessionMessagesInput)
 			provider: input.config.providerId,
 			info: compactionModelInfo,
 		},
+		...(overflow ? { overflowRecovery: true } : {}),
+		...(overflow?.requestedTokens && overflow.requestedTokens > 0
+			? { previousRequestInputTokens: overflow.requestedTokens }
+			: {}),
 		emitStatusNotice: input.emitStatusNotice,
 	})
 	if (!result) {

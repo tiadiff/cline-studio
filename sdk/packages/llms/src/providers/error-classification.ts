@@ -17,7 +17,9 @@ const CONTEXT_WINDOW_CODES = new Set(["context_length_exceeded"]);
 const CONTEXT_WINDOW_PATTERNS = [
 	/\bcontext\s*(?:length|window|limit)\b/i,
 	/\bmaximum\s*context\b/i,
-	/\b(?:input\s*)?tokens?\s+exceeds?\b/i,
+	/\bexceeds?\s+(?:the\s+)?(?:available\s+)?context\s*size\b/i,
+	/\bcontext\s*size\s*(?:exceeded|limit)\b/i,
+	/\b(?:input\s*)?tokens?\)?\s+exceeds?\b/i,
 	/\btoo\s*many\s*tokens?\b/i,
 	/\binput\s+is\s+too\s+long\b/i,
 	/\bprompt\s+is\s+too\s+long\b/i,

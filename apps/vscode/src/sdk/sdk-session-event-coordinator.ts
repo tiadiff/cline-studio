@@ -39,7 +39,7 @@ export interface SdkSessionEventCoordinatorOptions {
 	getTurnPhase?: () => TurnPhase
 	captureProviderApiError?: (event: ProviderFailureTelemetry) => void
 	beginProviderFailureTelemetryTurn?: () => void
-	onTurnErrorDetected?: () => void
+	onTurnErrorDetected?: (errorMessage?: string) => void
 	onTurnCompleted?: () => void
 }
 
@@ -124,8 +124,14 @@ export class SdkSessionEventCoordinator {
 					// offer error recovery (Retry / Start New Task), not the followup state.
 					this.options.setTurnPhase?.("error")
 					this.options.sessions.setRunning(false)
+					const recentMessages = this.options.getTask()?.messageStateHandler.getClineMessages() ?? []
+					const lastErrorMsg =
+						[...result.messages, ...recentMessages]
+							.reverse()
+							.find((m) => (m.type === "ask" && m.ask === "api_req_failed") || (m.type === "say" && m.say === "error"))
+							?.text ?? undefined
 					try {
-						this.options.onTurnErrorDetected?.()
+						this.options.onTurnErrorDetected?.(lastErrorMsg)
 					} catch (err) {
 						Logger.error("[SdkController] onTurnErrorDetected failed:", err)
 					}

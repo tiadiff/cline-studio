@@ -104,4 +104,45 @@ describe("LocalAiRecoveryCoordinator", () => {
 		expect(order).toEqual(["waitForSessionIdle", "compact(running=false)", "sendAskResponse"])
 		expect(trackedSend).toHaveBeenCalledWith("custom resume")
 	})
+
+	it("handles llama.cpp context overflow with escalating compaction, skips VRAM unload, uses sendRetry, and halts on zero-progress stall", async () => {
+		const sendRetry = vi.fn().mockResolvedValue(undefined)
+		const coordinator = new LocalAiRecoveryCoordinator({
+			compactTask,
+			sendAskResponse,
+			sendRetry,
+			maxAttempts: 5,
+			windowMs: 180000,
+		})
+
+		const err1 = "request (55872 tokens) exceeds the available context size (49152 tokens), try increasing it"
+		expect(await coordinator.handleTurnError(undefined, err1)).toBe(true)
+		expect(global.fetch).not.toHaveBeenCalled()
+		expect(compactTask).toHaveBeenLastCalledWith({
+			overflowContext: {
+				requestedTokens: 55872,
+				availableContextTokens: 49152,
+				aggressivenessLevel: 0,
+			},
+		})
+		expect(sendRetry).toHaveBeenCalledTimes(1)
+		expect(sendAskResponse).not.toHaveBeenCalled()
+
+		// Second overflow escalates to level 1
+		const err2 = "request (55963 tokens) exceeds the available context size (49152 tokens), try increasing it"
+		expect(await coordinator.handleTurnError(undefined, err2)).toBe(true)
+		expect(compactTask).toHaveBeenLastCalledWith({
+			overflowContext: {
+				requestedTokens: 55963,
+				availableContextTokens: 49152,
+				aggressivenessLevel: 1,
+			},
+		})
+		expect(sendRetry).toHaveBeenCalledTimes(2)
+
+		// Third overflow with zero token shrinkage halts the loop immediately
+		const err3 = "request (55989 tokens) exceeds the available context size (49152 tokens), try increasing it"
+		expect(await coordinator.handleTurnError(undefined, err3)).toBe(false)
+		expect(sendRetry).toHaveBeenCalledTimes(2)
+	})
 })

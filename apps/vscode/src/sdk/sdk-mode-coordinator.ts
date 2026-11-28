@@ -48,7 +48,7 @@ export interface SdkModeCoordinatorOptions {
 	 * Approve/Reject buttons wired to an approval that was already denied.
 	 */
 	setTurnPhase: (phase: TurnPhase, anchorTs?: number) => void
-	resolveContextMentions: (text: string) => Promise<string>
+	resolveContextMentions: (text: string, options?: { skipOrchestrator?: boolean }) => Promise<string>
 	/**
 	 * Called right before an auto-continue send kicks off a new turn. Mirrors
 	 * initTask/askResponse: moves the turn phase to "streaming" (footer shows

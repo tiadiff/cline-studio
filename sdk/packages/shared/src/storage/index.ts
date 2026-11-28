@@ -62,6 +62,7 @@ export {
 	SKILLS_CONFIG_DIRECTORY_NAME,
 	setClineDir,
 	setClineDirIfUnset,
+	setDefaultClineDir,
 	setHomeDir,
 	setHomeDirIfUnset,
 	type TaskSpecsScope,

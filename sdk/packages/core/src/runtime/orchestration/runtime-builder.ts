@@ -41,6 +41,7 @@ import {
 	type ToolRoutingRule,
 } from "../../extensions/tools";
 import { createPlanModeCommandGuardExtension } from "../../extensions/tools/command-guard-extension";
+import { createDestructiveCommandGuardExtension } from "../../extensions/tools/destructive-command-guard";
 import {
 	AgentTeamsRuntime,
 	bootstrapAgentTeams,
@@ -175,8 +176,8 @@ function createBuiltinToolsList(
 			executors: {
 				...(skillsExecutor
 					? {
-							skills: skillsExecutor,
-						}
+						skills: skillsExecutor,
+					}
 					: {}),
 				...(executorOverrides ?? {}),
 			},
@@ -282,7 +283,7 @@ async function loadConfiguredMcpTools(options: {
 	}
 
 	if (registrations.length === 0) {
-		await manager.dispose().catch(() => {});
+		await manager.dispose().catch(() => { });
 		return { tools: [] };
 	}
 
@@ -324,15 +325,15 @@ async function loadConfiguredMcpTools(options: {
 		tools,
 		...(options.mcpApps
 			? {
-					mcpApps: createMcpAppsRuntime({
-						manager,
-						serverNames: enabled.map((registration) => registration.name),
-						agentTools,
-						isToolEnabled: (agentToolName) =>
-							isToolEnabledByPolicies(agentToolName, options.toolPolicies) &&
-							!options.disabledToolNames?.has(agentToolName),
-					}),
-				}
+				mcpApps: createMcpAppsRuntime({
+					manager,
+					serverNames: enabled.map((registration) => registration.name),
+					agentTools,
+					isToolEnabled: (agentToolName) =>
+						isToolEnabledByPolicies(agentToolName, options.toolPolicies) &&
+						!options.disabledToolNames?.has(agentToolName),
+				}),
+			}
 			: {}),
 		shutdown: async () => {
 			await manager.dispose();
@@ -410,12 +411,12 @@ function normalizeConfig(
 		yolo: config.yolo === true,
 		missionLogIntervalSteps:
 			typeof config.missionLogIntervalSteps === "number" &&
-			Number.isFinite(config.missionLogIntervalSteps)
+				Number.isFinite(config.missionLogIntervalSteps)
 				? config.missionLogIntervalSteps
 				: 3,
 		missionLogIntervalMs:
 			typeof config.missionLogIntervalMs === "number" &&
-			Number.isFinite(config.missionLogIntervalMs)
+				Number.isFinite(config.missionLogIntervalMs)
 				? config.missionLogIntervalMs
 				: 120000,
 	};
@@ -445,7 +446,7 @@ export class DefaultRuntimeBuilder implements RuntimeBuilder {
 			configExtensions,
 			toolExecutors,
 		} = input;
-		const onTeamEvent = input.onTeamEvent ?? (() => {});
+		const onTeamEvent = input.onTeamEvent ?? (() => { });
 		const normalized = normalizeConfig(config);
 		const modelTools: ModelTool[] = [];
 		if (
@@ -476,8 +477,8 @@ export class DefaultRuntimeBuilder implements RuntimeBuilder {
 		const teamStoreKey = config.sessionId?.trim() || effectiveTeamName;
 		const configuredAgents = normalized.enableSpawnAgent
 			? loadConfiguredAgentConfigs({
-					workspaceRoot: workspaceConfigRoot,
-				})
+				workspaceRoot: workspaceConfigRoot,
+			})
 			: { configs: [], errors: [] };
 		const configuredAgentsNeedSkills = configuredAgents.configs.some(
 			(agent) => agent.skills !== undefined,
@@ -509,17 +510,17 @@ export class DefaultRuntimeBuilder implements RuntimeBuilder {
 			userInstructionService = createUserInstructionConfigService({
 				skills: needsSkillsConfigService
 					? {
-							workspacePath: workspaceConfigRoot,
-							includePluginSkills: pluginsEnabled,
-							pluginSkillDirectories: pluginsEnabled
-								? input.pluginSkillDirectories
-								: undefined,
-							pluginPaths: config.pluginPaths,
-							cwd: config.cwd,
-							agentPluginSkills: pluginsEnabled
-								? input.agentPluginSkills
-								: undefined,
-						}
+						workspacePath: workspaceConfigRoot,
+						includePluginSkills: pluginsEnabled,
+						pluginSkillDirectories: pluginsEnabled
+							? input.pluginSkillDirectories
+							: undefined,
+						pluginPaths: config.pluginPaths,
+						cwd: config.cwd,
+						agentPluginSkills: pluginsEnabled
+							? input.agentPluginSkills
+							: undefined,
+					}
 					: { workspacePath: workspaceConfigRoot },
 				rules: { workspacePath: config.cwd },
 				workflows: { workspacePath: config.cwd },
@@ -547,7 +548,7 @@ export class DefaultRuntimeBuilder implements RuntimeBuilder {
 		}
 
 		if (userInstructionService) {
-			await userInstructionService.start().catch(() => {});
+			await userInstructionService.start().catch(() => { });
 		}
 
 		const registerSkillsTool =
@@ -568,12 +569,12 @@ export class DefaultRuntimeBuilder implements RuntimeBuilder {
 		const userInstructionPlugin =
 			userInstructionService && userInstructionsEnabled
 				? userInstructionService.createExtension({
-						includeRules: rulesEnabled,
-						includeSkills: rootSkillsEnabled,
-						includeWorkflows: workflowsEnabled,
-						registerSkillsTool,
-						allowedSkillNames: config.skills,
-					})
+					includeRules: rulesEnabled,
+					includeSkills: rootSkillsEnabled,
+					includeWorkflows: workflowsEnabled,
+					registerSkillsTool,
+					allowedSkillNames: config.skills,
+				})
 				: undefined;
 		// Plan mode keeps run_commands for read-only investigation; this
 		// beforeTool hook is the hard backstop that rejects file-editing
@@ -585,12 +586,19 @@ export class DefaultRuntimeBuilder implements RuntimeBuilder {
 		const planModeCommandGuard =
 			normalized.mode === "plan" && normalized.enableTools
 				? createPlanModeCommandGuardExtension({
-						telemetry: telemetry ?? config.telemetry,
-					})
+					telemetry: telemetry ?? config.telemetry,
+				})
 				: undefined;
+		// Always-on (plan AND act) hard backstop against catastrophic commands
+		// (rm -rf on root/home/project, disk wipes, git reset --hard, ...). Unattended
+		// runs auto-approve tools, so this must reject before approval/execution.
+		const destructiveCommandGuard = normalized.enableTools
+			? createDestructiveCommandGuardExtension({ cwd: config.cwd })
+			: undefined;
 		const injectedExtensions = [
 			userInstructionPlugin,
 			planModeCommandGuard,
+			destructiveCommandGuard,
 		].filter((extension) => extension !== undefined);
 		const runtimeExtensions =
 			injectedExtensions.length > 0
@@ -645,23 +653,22 @@ export class DefaultRuntimeBuilder implements RuntimeBuilder {
 		);
 		const teamPersistence = teamStore
 			? new TeamPersistenceWriter({
-					teamKey: teamStoreKey,
-					store: teamStore,
-					source: () => teamRuntime,
-					teammates: () => Array.from(teammateSpecs.values()),
-					onError: (error) =>
-						(logger ?? config.logger)?.log?.(
-							`[team] failed to persist team state: ${
-								error instanceof Error ? error.message : String(error)
-							}`,
-						),
-				})
+				teamKey: teamStoreKey,
+				store: teamStore,
+				source: () => teamRuntime,
+				teammates: () => Array.from(teammateSpecs.values()),
+				onError: (error) =>
+					(logger ?? config.logger)?.log?.(
+						`[team] failed to persist team state: ${error instanceof Error ? error.message : String(error)
+						}`,
+					),
+			})
 			: undefined;
 		const registryKey = config.sessionId || effectiveTeamName;
 		let leadAgentInstance:
 			| {
-					addTools: (tools: AgentTool[]) => void;
-			  }
+				addTools: (tools: AgentTool[]) => void;
+			}
 			| undefined;
 		let pendingLeadTeamTools: AgentTool[] = [];
 		let restoredStateHydratedIntoRuntime = false;
@@ -698,25 +705,25 @@ export class DefaultRuntimeBuilder implements RuntimeBuilder {
 							createSubAgentTools: (agent) =>
 								normalized.enableTools
 									? filterToolsForConfiguredAgent(
-											createBuiltinToolsList(
-												config.cwd,
-												agent.providerId ?? config.providerId,
-												normalized.mode,
-												agent.modelId ?? config.modelId,
-												config.toolRoutingRules,
-												effectiveToolPolicies,
-												agent.skills !== undefined &&
-													userInstructionService?.createSkillsExecutor
-													? userInstructionService.createSkillsExecutor(
-															agent.skills,
-														)
-													: undefined,
-												toolExecutors,
-												telemetry ?? config.telemetry,
-												input.runCommandExecutionController,
-											),
-											agent,
-										)
+										createBuiltinToolsList(
+											config.cwd,
+											agent.providerId ?? config.providerId,
+											normalized.mode,
+											agent.modelId ?? config.modelId,
+											config.toolRoutingRules,
+											effectiveToolPolicies,
+											agent.skills !== undefined &&
+												userInstructionService?.createSkillsExecutor
+												? userInstructionService.createSkillsExecutor(
+													agent.skills,
+												)
+												: undefined,
+											toolExecutors,
+											telemetry ?? config.telemetry,
+											input.runCommandExecutionController,
+										),
+										agent,
+									)
 									: [],
 							hookErrorMode: config.hookErrorMode,
 							onSubAgentEvent: input.onSubAgentEvent,
@@ -806,18 +813,18 @@ export class DefaultRuntimeBuilder implements RuntimeBuilder {
 					},
 					createBaseTools: normalized.enableTools
 						? () =>
-								createBuiltinToolsList(
-									config.cwd,
-									config.providerId,
-									normalized.mode,
-									config.modelId,
-									config.toolRoutingRules,
-									effectiveToolPolicies,
-									undefined,
-									toolExecutors,
-									telemetry ?? config.telemetry,
-									input.runCommandExecutionController,
-								)
+							createBuiltinToolsList(
+								config.cwd,
+								config.providerId,
+								normalized.mode,
+								config.modelId,
+								config.toolRoutingRules,
+								effectiveToolPolicies,
+								undefined,
+								toolExecutors,
+								telemetry ?? config.telemetry,
+								input.runCommandExecutionController,
+							)
 						: undefined,
 					teammateConfigProvider: delegatedAgentConfigProvider,
 				});
@@ -865,43 +872,43 @@ export class DefaultRuntimeBuilder implements RuntimeBuilder {
 		);
 		const teamCompletionGuard = normalized.enableAgentTeams
 			? (): string | undefined => {
-					const rt = this.teamRuntimeEntries.get(registryKey)?.runtime;
-					if (!rt) return undefined;
-					const tasks = rt.listTasks();
-					const hasInProgress = tasks.some(
-						(t) => t.status === "in_progress" || t.status === "pending",
-					);
-					const runs = rt.listRuns({});
-					const hasActiveRuns = runs.some(
-						(r) => r.status === "running" || r.status === "queued",
-					);
-					if (hasInProgress || hasActiveRuns) {
-						const pending = tasks
-							.filter(
-								(t) => t.status === "in_progress" || t.status === "pending",
-							)
-							.map((t) => `${t.id} (${t.status}): ${t.title}`)
-							.join(", ");
-						const activeRunSummary = runs
-							.filter((r) => r.status === "running" || r.status === "queued")
-							.map((r) => `${r.id} (${r.status})`)
-							.join(", ");
-						const parts = [];
-						if (pending) parts.push(`Unfinished tasks: ${pending}`);
-						if (activeRunSummary)
-							parts.push(`Active runs: ${activeRunSummary}`);
-						return `[SYSTEM] You still have team obligations. ${parts.join(". ")}. Use team_run_task to delegate work, or team_task with action=complete to mark tasks done, or team_await_runs to wait for active runs. Do NOT stop until all tasks are completed.`;
-					}
-					return undefined;
+				const rt = this.teamRuntimeEntries.get(registryKey)?.runtime;
+				if (!rt) return undefined;
+				const tasks = rt.listTasks();
+				const hasInProgress = tasks.some(
+					(t) => t.status === "in_progress" || t.status === "pending",
+				);
+				const runs = rt.listRuns({});
+				const hasActiveRuns = runs.some(
+					(r) => r.status === "running" || r.status === "queued",
+				);
+				if (hasInProgress || hasActiveRuns) {
+					const pending = tasks
+						.filter(
+							(t) => t.status === "in_progress" || t.status === "pending",
+						)
+						.map((t) => `${t.id} (${t.status}): ${t.title}`)
+						.join(", ");
+					const activeRunSummary = runs
+						.filter((r) => r.status === "running" || r.status === "queued")
+						.map((r) => `${r.id} (${r.status})`)
+						.join(", ");
+					const parts = [];
+					if (pending) parts.push(`Unfinished tasks: ${pending}`);
+					if (activeRunSummary)
+						parts.push(`Active runs: ${activeRunSummary}`);
+					return `[SYSTEM] You still have team obligations. ${parts.join(". ")}. Use team_run_task to delegate work, or team_task with action=complete to mark tasks done, or team_await_runs to wait for active runs. Do NOT stop until all tasks are completed.`;
 				}
+				return undefined;
+			}
 			: undefined;
 		const completionPolicy = requiresCompletionTool
 			? {
-					requireCompletionTool: true,
-					...(teamCompletionGuard
-						? { completionGuard: teamCompletionGuard }
-						: {}),
-				}
+				requireCompletionTool: true,
+				...(teamCompletionGuard
+					? { completionGuard: teamCompletionGuard }
+					: {}),
+			}
 			: teamCompletionGuard
 				? { completionGuard: teamCompletionGuard }
 				: undefined;

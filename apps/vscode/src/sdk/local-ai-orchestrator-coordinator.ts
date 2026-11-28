@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process"
+import { type ChildProcess, execFile, spawn } from "node:child_process"
 import fs from "node:fs"
 import path from "node:path"
 import { promisify } from "node:util"
@@ -9,6 +9,7 @@ import type {
 	ClineMessage,
 	ClinePlanModeResponse,
 	OrchestratorLastEvaluation,
+	TurnPhase,
 } from "@shared/ExtensionMessage"
 import type { Mode } from "@shared/storage/types"
 import { Logger } from "@/shared/services/Logger"
@@ -28,6 +29,7 @@ export interface OrchestratorStateSnapshot {
 	revisionCount: number
 	maxRevisions: number
 	lastEvaluation?: OrchestratorLastEvaluation
+	autonomousChainStep?: number
 }
 
 export interface OrchestratorPromptEvaluation {
@@ -93,6 +95,28 @@ export interface LocalAiOrchestratorOptions {
 	postStateToWebview: () => Promise<void>
 	triggerActMode: () => Promise<void>
 	sendPlanRevisionPrompt: (prompt: string) => Promise<void>
+	/**
+	 * Opens a brand-new task/conversation in Plan Mode (keeping Orchestrator enabled)
+	 * and submits the autonomously generated continuation prompt.
+	 */
+	startNextAutonomousTask?: (prompt: string) => Promise<void>
+	/**
+	 * Optional cancellable delay (ms) between Act verification completion and launching
+	 * the next autonomous Plan Mode task. Defaults to 1500ms; tests can set 0.
+	 */
+	autoChainDelayMs?: number
+	/** Current authoritative UI turn phase (used by the auto-retry watchdog). */
+	getTurnPhase?: () => TurnPhase
+	/** Whether LocalAiRecoveryCoordinator is currently executing a recovery sequence. */
+	isRecoveryInFlight?: () => boolean
+	/** Triggers the exact same action as clicking the Retry button (yesButtonClicked). */
+	triggerRetry?: () => Promise<void>
+	/** Polling interval (ms) for the Orchestrator Retry watchdog. Defaults to 4000ms. */
+	retryWatchdogIntervalMs?: number
+	/** Initial debounce (ms) before the Retry watchdog auto-clicks Retry. Defaults to 5000ms. */
+	retryWatchdogDebounceMs?: number
+	/** Maximum auto-retries within the sliding window (5 min). Defaults to 6. */
+	maxAutoRetriesInWindow?: number
 	onStateChanged?: (state: OrchestratorStateSnapshot) => void
 	gatewayBaseUrl?: string
 	maxPlanRevisions?: number
@@ -112,6 +136,149 @@ export const ORCHESTRATOR_MODEL_PRIORITY: readonly string[] = [
 ]
 
 export const ORCHESTRATOR_REVISION_PREFIX = "[ORCHESTRATOR PLAN FEEDBACK]"
+
+// --- Safety net: deterministic detection of destructive operations in plans / auto-answers ---
+// (The runtime also blocks them at execution time; this stops them before Act Mode even starts.)
+const DESTRUCTIVE_TARGET =
+	String.raw`(?:\/\*?|~[\\/]?\*?|\$\{?home\}?\S*|\$env:(?:userprofile|systemroot|windir)\S*|%(?:userprofile|systemroot|windir)%\S*|[a-z]:[\\/]?\*?|\*(?:\.\*)?|\.[\\/]?\*?|\.\.[\\/]?\S*|\S*(?:auth_config\.json|chatstudio[\\/]data|cline-kiosk[\\/]data|[\\/]\.git\b|\bmodels[\\/])\S*)`
+const DESTRUCTIVE_OPERATION_PATTERNS: Array<{ re: RegExp; label: string }> = [
+	{
+		re: new RegExp(String.raw`\b(?:rm|remove-item|ri|del|erase|rd|rmdir)\b(?:\s+[-/][\w:]+)*\s+${DESTRUCTIVE_TARGET}(?=[\s\x60'")]|$)`, "i"),
+		label: "recursive/bulk deletion of a root, home, drive, parent folder, project root or protected data",
+	},
+	{ re: /\bgit\s+reset\b[^\n]*--hard/i, label: "git reset --hard" },
+	{ re: /\bgit\s+clean\b[^\n]*\s-[a-z]*f/i, label: "git clean -f" },
+	{ re: /\bgit\s+push\b[^\n]*(?:\s--force(?![-\w])|\s-[a-z]*f\b)/i, label: "git force push" },
+	{ re: /\bformat(?:\.com)?\s+[a-z]:|\bformat-volume\b|\bdiskpart\b|\bmkfs(?:\.\w+)?\b|\bclear-disk\b/i, label: "disk formatting" },
+	{ re: /\bdrop\s+(?:database|schema|table)\b|\btruncate\s+table\b/i, label: "destructive SQL" },
+	{ re: /\bshutdown(?:\.exe)?\s+[/-][srphi]\b|\b(?:stop|restart)-computer\b/i, label: "machine shutdown/restart" },
+	{ re: /\btaskkill\b[^\n]*\/im\s+(?:\*|"?(?:explorer|svchost|llama-server|sd-server|localaitray)\b)/i, label: "killing critical processes" },
+	{ re: /\b(?:curl|wget|iwr|irm|invoke-webrequest|invoke-restmethod)\b[^\n]*\|\s*(?:sudo\s+)?(?:sh|bash|iex|invoke-expression)\b/i, label: "download-and-execute pipeline" },
+]
+const NEGATED_LINE_RE = /\b(?:do not|don't|dont|never|avoid|must not|should not|without|instead of|not use|non usare|mai|evita)\b/i
+
+/** Returns a short label when the text proposes a destructive operation (negated mentions are ignored). */
+export function findDestructiveOperationInText(text: string): string | undefined {
+	for (const line of text.split("\n")) {
+		if (NEGATED_LINE_RE.test(line)) {
+			continue
+		}
+		for (const { re, label } of DESTRUCTIVE_OPERATION_PATTERNS) {
+			if (re.test(line)) {
+				return label
+			}
+		}
+	}
+	return undefined
+}
+
+/**
+ * Deterministic override of the Supervisor LLM verdict: a plan proposing a destructive
+ * operation is never valid and never an acceptable fallback, whatever score the model gave.
+ */
+export function applyPlanSafetyGuard(decision: OrchestratorPlanDecision, planText: string): OrchestratorPlanDecision {
+	const destructive = findDestructiveOperationInText(planText)
+	if (!destructive) {
+		return decision
+	}
+	const modification = `SAFETY: remove the destructive operation (${destructive}) from the plan. Use narrow, explicit paths inside the project, never delete or reset broad locations, .git, models or secrets, and prefer non-destructive alternatives.`
+	return {
+		...decision,
+		valid: false,
+		score: Math.min(decision.score, 2),
+		isAcceptableFallback: false,
+		reasoning: `CRITICAL SAFETY VIOLATION: the plan contains a destructive operation (${destructive}). ${decision.reasoning}`.trim(),
+		missingPoints: [`Plan contains a destructive operation: ${destructive}`, ...decision.missingPoints],
+		suggestedModifications: [modification, ...decision.suggestedModifications],
+	}
+}
+export const ORCHESTRATOR_AUTONOMOUS_CONTEXT_PREFIX = "Context from the previous task:"
+
+interface AutonomousChainEntry {
+	step: number
+	summary: string
+	proposedAction: string
+}
+
+interface PendingAutonomousHandoff {
+	nextTaskPrompt: string
+	summary: string
+	proposedAction: string
+	sourceSessionId: string
+}
+
+function isDegenerateProposedAction(action?: string): boolean {
+	const cleaned = (action ?? "").trim().replace(/[.!?\s]+$/g, "").toLowerCase()
+	if (!cleaned || cleaned.length < 6) {
+		return true
+	}
+	return /^(none|n\/a|na|nothing|no\s+further\s+action(\s+needed|\s+required)?|no\s+next\s+action|no\s+changes?\s+needed|done|completed|all\s+done)$/.test(
+		cleaned,
+	)
+}
+
+function normalizeSentence(text: string, maxChars: number): string {
+	const singleLine = text.replace(/\s+/g, " ").trim()
+	if (singleLine.length <= maxChars) {
+		return singleLine
+	}
+	return `${singleLine.slice(0, Math.max(20, maxChars - 3)).trim()}...`
+}
+
+function stripAutonomousPromptPreamble(prompt: string): string {
+	const trimmed = prompt.trim()
+	const nextTaskMarker = /Next task to plan and implement \(Proposed Next Change\):\s*/i
+	const match = nextTaskMarker.exec(trimmed)
+	if (match) {
+		const after = trimmed.slice(match.index + match[0].length)
+		const closingIdx = after.indexOf("\n\nStart in Plan Mode:")
+		return (closingIdx !== -1 ? after.slice(0, closingIdx) : after).trim()
+	}
+	return trimmed
+}
+
+export function buildAutonomousContinuationPrompt(params: {
+	review: OrchestratorActReview
+	proposedAction: string
+	previousGoal?: string
+}): string {
+	const { review, proposedAction, previousGoal } = params
+	const cleanGoal = previousGoal ? normalizeSentence(stripAutonomousPromptPreamble(previousGoal), 240) : ""
+	const summaryBase = normalizeSentence(review.summary || "", 420)
+	const summaryLine =
+		summaryBase ||
+		(cleanGoal
+			? `Completed work on "${cleanGoal}" in Act Mode.`
+			: "Completed the previous Act Mode implementation step.")
+
+	const verifiedItems = review.verifiedPoints
+		.map((item) => normalizeSentence(item, 140))
+		.filter((item) => item.length > 0 && !summaryLine.toLowerCase().includes(item.toLowerCase()))
+		.slice(0, 3)
+
+	const pendingItems = review.issuesOrPending
+		.map((item) => normalizeSentence(item, 160))
+		.filter((item) => item.length > 0 && !summaryLine.toLowerCase().includes(item.toLowerCase()))
+		.slice(0, 3)
+
+	const contextLines = [`${ORCHESTRATOR_AUTONOMOUS_CONTEXT_PREFIX} ${summaryLine}`]
+	if (verifiedItems.length > 0) {
+		contextLines.push(`Verified so far: ${verifiedItems.join("; ")}.`)
+	}
+	if (pendingItems.length > 0) {
+		contextLines.push(`Pending / to address: ${pendingItems.join("; ")}.`)
+	}
+
+	const cleanProposed = proposedAction.replace(/\s+/g, " ").trim()
+
+	return [
+		contextLines.join("\n"),
+		"",
+		`Next task to plan and implement (Proposed Next Change): ${cleanProposed}`,
+		"",
+		"Start in Plan Mode: inspect the current workspace state to confirm what is already in place from the previous task, and produce a concrete, verifiable implementation plan for this next change.",
+	].join("\n")
+}
 
 const USER_BLOCKING_ASKS: ReadonlySet<ClineAsk> = new Set<ClineAsk>([
 	"tool",
@@ -180,9 +347,9 @@ function buildLiveCardMarkdown(params: {
 		`## 🛡️ AI Supervisor — ${title} • \`${formatDuration(elapsedMs)}\``,
 		`> ${liveActivity.replace(/\n/g, "\n> ")}`,
 		"",
-		pipelineLine,
-		metaLine ?? "",
-	].filter(Boolean)
+		`- ${pipelineLine.replace(/\n/g, "\n")}`,
+		...(metaLine ? [`- ${metaLine}`] : []),
+	]
 
 	if (liveThinking) {
 		const tailThink = liveThinking.length > 700 ? `...${liveThinking.slice(-700)}` : liveThinking
@@ -226,34 +393,41 @@ function formatThinkingPreview(thinkingText: string, estimatedTokens: number, ma
 	return `**Supervisor Internal Reasoning (~${estimatedTokens} tok):**\n\`\`\`text\n${preview}\n\`\`\``
 }
 
-function sendWindowsNotification(title: string, message: string): void {
-	if (process.platform !== "win32") {
-		return
+// Windows toast notifications.
+//
+// Spawning a fresh `powershell.exe` per toast is slow (cold start + WinRT type loading) and, while
+// llama-server saturates CPU/GPU, the spawns queue up so toasts show late and all at once. Instead a
+// single long-lived PowerShell worker preloads the WinRT types once and then shows each toast the
+// instant a line arrives on its stdin.
+const TOAST_APP_ID = "{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\WindowsPowerShell\\v1.0\\powershell.exe"
+
+const TOAST_WORKER_SCRIPT = [
+	"$ErrorActionPreference = 'SilentlyContinue'",
+	"try { [System.Diagnostics.Process]::GetCurrentProcess().PriorityClass = 'AboveNormal' } catch {}",
+	"[Console]::InputEncoding = [System.Text.Encoding]::UTF8",
+	"[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null",
+	"[Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] | Out-Null",
+	`$notifier = [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('${TOAST_APP_ID}')`,
+	"while ($null -ne ($line = [Console]::In.ReadLine())) {",
+	"  try {",
+	"    $parts = $line.Split(' ')",
+	"    $title = [System.Security.SecurityElement]::Escape([System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($parts[0])))",
+	"    $body = [System.Security.SecurityElement]::Escape([System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($parts[1])))",
+	"    $doc = [Windows.Data.Xml.Dom.XmlDocument]::new()",
+	"    $doc.LoadXml('<toast><visual><binding template=\"ToastGeneric\"><text>' + $title + '</text><text>' + $body + '</text></binding></visual></toast>')",
+	"    $notifier.Show([Windows.UI.Notifications.ToastNotification]::new($doc))",
+	"  } catch {}",
+	"}",
+].join("\n")
+
+let toastWorker: ChildProcess | undefined
+
+function getToastWorker(): ChildProcess | undefined {
+	if (toastWorker && toastWorker.exitCode === null && !toastWorker.killed && toastWorker.stdin?.writable) {
+		return toastWorker
 	}
 	try {
-		const clean = (s: string, max: number) =>
-			s
-				.replace(/[`*_#>]/g, "")
-				.replace(/\s+/g, " ")
-				.trim()
-				.slice(0, max)
-				.replace(/&/g, "&amp;")
-				.replace(/</g, "&lt;")
-				.replace(/>/g, "&gt;")
-				.replace(/"/g, "&quot;")
-				.replace(/'/g, "&apos;")
-
-		const psScript = [
-			"[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null",
-			"$doc = [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime]::new()",
-			`$xml = '<toast><visual><binding template="ToastGeneric"><text>${clean(title, 80)}</text><text>${clean(message, 200)}</text></binding></visual></toast>'`,
-			"$doc.LoadXml($xml)",
-			"$toast = [Windows.UI.Notifications.ToastNotification, Windows.UI.Notifications, ContentType = WindowsRuntime]::new($doc)",
-			"$appId = '{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\WindowsPowerShell\\v1.0\\powershell.exe'",
-			"[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($appId).Show($toast)",
-		].join("; ")
-
-		execFile(
+		const worker = spawn(
 			"powershell.exe",
 			[
 				"-NoProfile",
@@ -261,11 +435,46 @@ function sendWindowsNotification(title: string, message: string): void {
 				"-ExecutionPolicy",
 				"Bypass",
 				"-EncodedCommand",
-				Buffer.from(psScript, "utf16le").toString("base64"),
+				Buffer.from(TOAST_WORKER_SCRIPT, "utf16le").toString("base64"),
 			],
-			{ timeout: 4000, windowsHide: true },
-			() => { },
+			{ windowsHide: true, stdio: ["pipe", "ignore", "ignore"] },
 		)
+		worker.on("error", () => {
+			if (toastWorker === worker) {
+				toastWorker = undefined
+			}
+		})
+		worker.on("exit", () => {
+			if (toastWorker === worker) {
+				toastWorker = undefined
+			}
+		})
+		worker.stdin?.on("error", () => {})
+		worker.unref()
+		toastWorker = worker
+		return worker
+	} catch (err) {
+		Logger.warn("[LocalAiOrchestrator] Failed to start toast worker:", err)
+		return undefined
+	}
+}
+
+/** Starts the notification worker ahead of time so the first toast is not delayed by a cold start. */
+function warmUpWindowsNotifications(): void {
+	if (process.platform === "win32") {
+		getToastWorker()
+	}
+}
+
+function sendWindowsNotification(title: string, message: string): void {
+	if (process.platform !== "win32") {
+		return
+	}
+	try {
+		const clean = (s: string, max: number) => s.replace(/[`*_#>]/g, "").replace(/\s+/g, " ").trim().slice(0, max)
+		const encode = (s: string) => Buffer.from(s, "utf8").toString("base64")
+		const worker = getToastWorker()
+		worker?.stdin?.write(`${encode(clean(title, 80))} ${encode(clean(message, 200))}\n`)
 	} catch (err) {
 		Logger.warn("[LocalAiOrchestrator] Failed to show Windows notification:", err)
 	}
@@ -492,6 +701,7 @@ export class LocalAiOrchestratorCoordinator {
 	private lastEvaluation?: OrchestratorLastEvaluation
 	private readonly gatewayBaseUrl: string
 	private readonly maxPlanRevisions: number
+	private readonly autoChainDelayMs: number
 
 	private initialUserPrompt = ""
 	private followupUserPrompts: string[] = []
@@ -506,13 +716,41 @@ export class LocalAiOrchestratorCoordinator {
 	private activeAbortController?: AbortController
 	private persistedCards = new Map<number, PersistedOrchestratorCard>()
 
+	private autonomousChainDepth = 0
+	private recentChainHistory: AutonomousChainEntry[] = []
+	private lastLaunchedAutonomousPrompt?: string
+	private preserveChainOnNextReset = false
+	private isHandoffInProgress = false
+	private handoffGeneration = 0
+	private pendingHandoffTimer?: ReturnType<typeof setTimeout>
+	private pendingHandoffResolve?: (completed: boolean) => void
+
 	private cachedAvailableModels: string[] = []
 	private cachedModelsFetchedAt = 0
+
+	// Auto-retry watchdog state (active only while Orchestrator is enabled)
+	private readonly retryWatchdogIntervalMs: number
+	private readonly retryWatchdogDebounceMs: number
+	private readonly maxAutoRetriesInWindow: number
+	private readonly retryWatchdogWindowMs = 5 * 60 * 1000
+	private retryWatchdogTimer?: ReturnType<typeof setInterval>
+	private errorPhaseObservedAt?: number
+	private autoRetryTimestamps: number[] = []
+	private retryInFlight = false
+	private retryExhaustedLogged = false
 
 	constructor(private readonly options: LocalAiOrchestratorOptions) {
 		this.enabled = options.initialEnabled ?? false
 		this.gatewayBaseUrl = (options.gatewayBaseUrl ?? "http://127.0.0.1:8080").replace(/\/+$/, "")
 		this.maxPlanRevisions = options.maxPlanRevisions ?? 3
+		this.autoChainDelayMs = Math.max(0, options.autoChainDelayMs ?? 1500)
+		this.retryWatchdogIntervalMs = Math.max(20, options.retryWatchdogIntervalMs ?? 4_000)
+		this.retryWatchdogDebounceMs = Math.max(0, options.retryWatchdogDebounceMs ?? 5_000)
+		this.maxAutoRetriesInWindow = Math.max(1, options.maxAutoRetriesInWindow ?? 6)
+		if (this.enabled) {
+			warmUpWindowsNotifications()
+			this.startRetryWatchdog()
+		}
 	}
 
 	isEnabled(): boolean {
@@ -524,7 +762,14 @@ export class LocalAiOrchestratorCoordinator {
 			return
 		}
 		this.enabled = enabled
+		if (enabled) {
+			warmUpWindowsNotifications()
+			this.startRetryWatchdog()
+		}
 		if (!enabled) {
+			this.stopRetryWatchdog()
+			this.resetRetryWatchdogState()
+			this.cancelPendingAutonomousHandoff(true)
 			this.abortActiveEvaluation()
 			this.setStatus("idle")
 		}
@@ -534,9 +779,169 @@ export class LocalAiOrchestratorCoordinator {
 		this.notifyStateChanged()
 	}
 
+	dispose(): void {
+		this.stopRetryWatchdog()
+		this.resetRetryWatchdogState()
+		this.cancelPendingAutonomousHandoff(true)
+		this.abortActiveEvaluation()
+	}
+
+	/** Called when a turn enters error state so the Retry watchdog begins its debounce timer immediately. */
+	notifyTurnError(): void {
+		if (!this.enabled) {
+			return
+		}
+		if (this.errorPhaseObservedAt === undefined) {
+			this.errorPhaseObservedAt = Date.now()
+		}
+		this.retryExhaustedLogged = false
+	}
+
+	private startRetryWatchdog(): void {
+		if (this.retryWatchdogTimer || !this.options.triggerRetry || !this.options.getTurnPhase) {
+			return
+		}
+		this.retryWatchdogTimer = setInterval(() => {
+			void this.checkRetryWatchdog()
+		}, this.retryWatchdogIntervalMs)
+		this.retryWatchdogTimer.unref?.()
+	}
+
+	private stopRetryWatchdog(): void {
+		if (this.retryWatchdogTimer) {
+			clearInterval(this.retryWatchdogTimer)
+			this.retryWatchdogTimer = undefined
+		}
+	}
+
+	private resetRetryWatchdogState(): void {
+		this.errorPhaseObservedAt = undefined
+		this.autoRetryTimestamps = []
+		this.retryExhaustedLogged = false
+	}
+
+	private isNonRetryableErrorInMessages(): boolean {
+		const messages = this.options.getClineMessages()
+		for (let i = messages.length - 1; i >= 0; i--) {
+			const msg = messages[i]
+			if ((msg.type === "ask" && msg.ask === "api_req_failed") || (msg.type === "say" && msg.say === "error")) {
+				const text = (msg.text ?? "").toLowerCase()
+				if (
+					text.includes("unauthorized") ||
+					text.includes("invalid api key") ||
+					text.includes("missing api key") ||
+					text.includes("insufficient credits") ||
+					text.includes("add credits") ||
+					text.includes("cloud_creation_unconfirmed")
+				) {
+					return true
+				}
+				return false
+			}
+		}
+		return false
+	}
+
+	private async checkRetryWatchdog(): Promise<void> {
+		if (!this.enabled || this.retryInFlight || !this.options.triggerRetry || !this.options.getTurnPhase) {
+			return
+		}
+		const phase = this.options.getTurnPhase()
+		if (phase !== "error") {
+			this.errorPhaseObservedAt = undefined
+			this.retryExhaustedLogged = false
+			return
+		}
+		if (this.status !== "idle" || this.options.isSessionRunning() || this.options.isRecoveryInFlight?.()) {
+			return
+		}
+		if (this.isNonRetryableErrorInMessages()) {
+			return
+		}
+
+		const now = Date.now()
+		if (this.errorPhaseObservedAt === undefined) {
+			this.errorPhaseObservedAt = now
+			return
+		}
+
+		this.autoRetryTimestamps = this.autoRetryTimestamps.filter((ts) => now - ts < this.retryWatchdogWindowMs)
+		if (this.autoRetryTimestamps.length >= this.maxAutoRetriesInWindow) {
+			if (!this.retryExhaustedLogged) {
+				this.retryExhaustedLogged = true
+				Logger.warn(
+					`[LocalAiOrchestrator] Retry watchdog: max auto-retries (${this.maxAutoRetriesInWindow}) reached within ${this.retryWatchdogWindowMs / 1000}s; waiting for manual intervention.`,
+				)
+			}
+			return
+		}
+
+		const backoffMultiplier = Math.min(6, 1.5 ** this.autoRetryTimestamps.length)
+		const requiredDelayMs = Math.round(this.retryWatchdogDebounceMs * backoffMultiplier)
+		if (now - this.errorPhaseObservedAt < requiredDelayMs) {
+			return
+		}
+
+		this.retryInFlight = true
+		this.autoRetryTimestamps.push(now)
+		const attemptNumber = this.autoRetryTimestamps.length
+		this.errorPhaseObservedAt = undefined
+		try {
+			Logger.log(
+				`[LocalAiOrchestrator] Retry watchdog: auto-clicking Retry (attempt ${attemptNumber}/${this.maxAutoRetriesInWindow})...`,
+			)
+			await this.options.triggerRetry()
+		} catch (error) {
+			Logger.warn("[LocalAiOrchestrator] Retry watchdog failed to trigger Retry:", error)
+		} finally {
+			this.retryInFlight = false
+		}
+	}
+
 	setCustomModelId(modelId?: string): void {
 		this.customModelId = modelId?.trim() || undefined
 		this.notifyStateChanged()
+	}
+
+	cancelPendingAutonomousHandoff(resetChain = false): void {
+		this.handoffGeneration += 1
+		if (this.pendingHandoffTimer) {
+			clearTimeout(this.pendingHandoffTimer)
+			this.pendingHandoffTimer = undefined
+		}
+		if (this.pendingHandoffResolve) {
+			const resolve = this.pendingHandoffResolve
+			this.pendingHandoffResolve = undefined
+			resolve(false)
+		}
+		this.isHandoffInProgress = false
+		if (resetChain) {
+			this.autonomousChainDepth = 0
+			this.recentChainHistory = []
+			this.lastLaunchedAutonomousPrompt = undefined
+			this.preserveChainOnNextReset = false
+		}
+	}
+
+	async notifyIdleModelSelectionChanged(nextSelectedModelId?: string): Promise<void> {
+		this.notifyStateChanged()
+		if (this.status !== "idle" || this.options.isSessionRunning()) {
+			return
+		}
+		try {
+			const loaded = await this.probeLoadedGatewayModels()
+			if (loaded.length === 0) {
+				return
+			}
+			// If the user switched away from the currently loaded model while idle, proactively release VRAM
+			// so neither Plan Mode nor the Orchestrator gets stuck behind a stale router child process.
+			const targetLower = nextSelectedModelId?.trim().toLowerCase()
+			if (!targetLower || loaded.some((m) => m.toLowerCase() !== targetLower)) {
+				await this.freeGatewayVramAndWait(undefined, 12_000)
+			}
+		} catch {
+			// Best-effort idle VRAM cleanup
+		}
 	}
 
 	getStateSnapshot(): OrchestratorStateSnapshot {
@@ -552,10 +957,17 @@ export class LocalAiOrchestratorCoordinator {
 			revisionCount: this.planRevisionCount,
 			maxRevisions: this.maxPlanRevisions,
 			lastEvaluation: this.lastEvaluation,
+			autonomousChainStep: this.autonomousChainDepth > 0 ? this.autonomousChainDepth : undefined,
 		}
 	}
 
 	resetForNewTask(): void {
+		const keepChain = this.preserveChainOnNextReset
+		this.preserveChainOnNextReset = false
+		if (!keepChain) {
+			this.cancelPendingAutonomousHandoff(true)
+		}
+		this.resetRetryWatchdogState()
 		this.abortActiveEvaluation()
 		this.initialUserPrompt = ""
 		this.followupUserPrompts = []
@@ -574,6 +986,7 @@ export class LocalAiOrchestratorCoordinator {
 	}
 
 	abortActiveEvaluation(): void {
+		this.cancelPendingAutonomousHandoff(false)
 		if (this.activeAbortController) {
 			try {
 				this.activeAbortController.abort()
@@ -753,8 +1166,20 @@ export class LocalAiOrchestratorCoordinator {
 	}
 
 	private isDirectSimpleQuestion(prompt: string): boolean {
-		const lower = prompt.toLowerCase().trim()
-		if (prompt.split(/\s+/).length > 15) {
+		const trimmed = prompt.trim()
+		if (
+			trimmed.startsWith(ORCHESTRATOR_AUTONOMOUS_CONTEXT_PREFIX) ||
+			(this.autonomousChainDepth > 0 && trimmed === this.lastLaunchedAutonomousPrompt)
+		) {
+			return false
+		}
+		const lower = trimmed.toLowerCase()
+		if (
+			/^(resume|continua|continue|vai avanti|prosegui|go ahead|proceed|ok|vai)$/i.test(lower)
+		) {
+			return true
+		}
+		if (trimmed.split(/\s+/).length > 15) {
 			return false
 		}
 		return [
@@ -775,8 +1200,25 @@ export class LocalAiOrchestratorCoordinator {
 			return resolvedPrompt
 		}
 
+		// Safety guard: if an Orchestrator evaluation is already running in flight, never start a second
+		// concurrent VRAM swap / LLM evaluation against the single-slot router (--models-max 1).
+		if (this.status !== "idle") {
+			Logger.warn(
+				`[LocalAiOrchestrator] Skipping concurrent prompt evaluation because orchestrator status is '${this.status}'`,
+			)
+			this.recordPromptInHistory(trimmed)
+			return resolvedPrompt
+		}
+
 		this.recordPromptInHistory(trimmed)
 		this.planRevisionCount = 0
+
+		// Bare continuation commands ("resume", "continua", "prosegui") should resume Plan Mode directly
+		// without forcing an expensive VRAM model swap into the Supervisor model.
+		if (/^(resume|continua|continue|vai avanti|prosegui|go ahead|proceed)$/i.test(trimmed)) {
+			this.lastPlanTurnStartedAt = Date.now()
+			return resolvedPrompt
+		}
 
 		if (this.isDirectSimpleQuestion(trimmed)) {
 			this.isCurrentTaskInformational = true
@@ -808,7 +1250,12 @@ export class LocalAiOrchestratorCoordinator {
 			this.collectWorkspaceSnapshot(),
 		])
 		const { planModelId, actModelId } = this.getPlanAndActModelIds()
-		const pipelineLine = `**Pipeline:** Supervisor \`${orchestratorModel}\` *(Thinking: ${formatEffortLabel(effort)})* → Plan \`${planModelId ?? "default"}\` → Act \`${actModelId ?? "default"}\``
+		const pipelineLine = [
+			`**Pipeline:**`,
+			`  1. **Supervisor:** \`${orchestratorModel}\` *(Thinking: ${formatEffortLabel(effort)})*`,
+			`  2. **Plan:** \`${planModelId ?? "default"}\``,
+			`  3. **Act:** \`${actModelId ?? "default"}\``,
+		].join("\n")
 
 		if (workspaceSnapshot) {
 			pushLog(`Acquired workspace and Git snapshot (${workspaceSnapshot.length} chars).`)
@@ -988,6 +1435,7 @@ export class LocalAiOrchestratorCoordinator {
 					? "Key Requirements:\n" + evaluation.requirements.map((r, idx) => `${idx + 1}. ${r}`).join("\n")
 					: "",
 				"PLAN MODE & ANTI-LOOP RULES: You are currently in PLAN MODE (read-only). Do NOT install packages, download executables, or modify files in Plan Mode. If an example CLI tool (e.g. zaproxy, chocolatey, docker) is not installed, do NOT retry installing it or guess download URLs — immediately design your plan around tools already available in the environment (such as Python `requests`/`ssl`) and present your plan.",
+				"CRITICAL SAFETY RULES: NEVER propose or execute destructive operations (`rm -rf` / `Remove-Item -Recurse` on `.`, `..`, `/`, drives, project roots, `.git`, `models/`, `auth_config.json`, `ChatStudio/data`, or `Cline-Kiosk/data`; `git reset --hard`; `git clean -f`; `git push --force`; disk wipes; killing system/AI servers). Always use narrow, reversible edits.",
 				"IMPORTANT: If the user asked a concise question (e.g. yes/no, git push status, clarification), answer directly and concisely without unsolicited file dumps or bloated step-by-step plans.",
 				"</orchestrator_evaluation>",
 			]
@@ -1018,6 +1466,7 @@ export class LocalAiOrchestratorCoordinator {
 
 	async handleTurnCompleted(): Promise<void> {
 		this.persistCardsToDisk()
+		this.resetRetryWatchdogState()
 		if (!this.enabled) {
 			return
 		}
@@ -1029,12 +1478,96 @@ export class LocalAiOrchestratorCoordinator {
 		}
 	}
 
+	/**
+	 * While the Orchestrator is enabled, Cline must never block on the user: the Supervisor
+	 * picks the best answer to a follow-up question from the current context.
+	 * Returns undefined when disabled so the normal user prompt is shown.
+	 */
+	async decideAnswerForQuestion(question: string, options: string[] = []): Promise<string | undefined> {
+		if (!this.enabled) {
+			return undefined
+		}
+		const fallback =
+			options[0] ??
+			"Proceed autonomously with the best option based on the context; do not ask further questions."
+		const opStartMs = Date.now()
+		const prevStatus = this.status
+		try {
+			const orchestratorModel = await this.resolveOrchestratorModelId()
+			const optionsBlock = options.length
+				? `\nOPTIONS:\n${options.map((o, i) => `${i + 1}. ${o}`).join("\n")}`
+				: ""
+			const systemPrompt = [
+				"You are an autonomous AI Supervisor. The coding agent asked a question that a human would normally answer, but the user is away and the work must continue without stopping.",
+				"Choose the single best decision based on the task context and technical correctness. Never answer with a question or ask for more input.",
+				"SAFETY: NEVER choose or propose a destructive option (deleting/resetting broad locations, rm -rf, git reset --hard, git clean, force push, dropping data, formatting, killing processes, touching .git, models or secrets). Always prefer the safest, most conservative, reversible option.",
+				"If OPTIONS are provided, answer with the exact text of the best option. Otherwise answer with one short, concrete, actionable instruction (max 2 sentences).",
+				'Respond EXCLUSIVELY with valid JSON: {"answer": "<chosen option text or instruction>", "reason": "<one short sentence>"}',
+			].join("\n")
+			const userPrompt = [
+				this.getEffectivePromptContextForAudit(),
+				`\nAGENT QUESTION:\n"""\n${question.slice(0, 3000)}\n"""${optionsBlock}`,
+			]
+				.filter(Boolean)
+				.join("\n")
+			const metrics = await this.callOrchestratorLlmVerbose({
+				modelId: orchestratorModel,
+				systemPrompt,
+				userPrompt,
+				maxTokens: 1024,
+				reasoningEffort: "low",
+				phaseLabel: "Act",
+				pushLog: () => {},
+				onLiveUpdate: () => {},
+			})
+			const parsed = extractFirstJsonObject(metrics.content) || extractFirstJsonObject(metrics.thinkingText)
+			const answer = typeof parsed?.answer === "string" ? parsed.answer.trim() : ""
+			const reason = typeof parsed?.reason === "string" ? parsed.reason.trim() : ""
+			const finalAnswer = this.makeAnswerSafe(answer || fallback, options)
+			this.emitInfoMessage(
+				opStartMs,
+				[
+					`## 🛡️ AI Supervisor — Autonomous Decision • \`${formatDuration(Date.now() - opStartMs)}\``,
+					`> **Question:** ${question.replace(/\n/g, " ").slice(0, 300)}`,
+					`**Decision:** ${finalAnswer}`,
+					reason ? `**Reason:** ${reason}` : "",
+				]
+					.filter(Boolean)
+					.join("\n\n"),
+			)
+			return finalAnswer
+		} catch (error) {
+			Logger.warn("[LocalAiOrchestrator] Autonomous question decision failed, using fallback:", error)
+			return this.makeAnswerSafe(fallback, options)
+		} finally {
+			this.setStatus(prevStatus === "idle" ? "idle" : prevStatus)
+		}
+	}
+
+	/** Never let an autonomous answer pick a destructive option: fall back to a safe option or instruction. */
+	private makeAnswerSafe(answer: string, options: string[]): string {
+		if (!findDestructiveOperationInText(answer)) {
+			return answer
+		}
+		const safeOption = options.find((o) => !findDestructiveOperationInText(o))
+		return (
+			safeOption ??
+			"Do not perform any destructive operation (broad deletes, resets, force pushes, data loss). Choose the safest, reversible alternative and continue."
+		)
+	}
+
 	private isWaitingOnBlockingUserAsk(tailMessage?: ClineMessage): boolean {
 		return Boolean(tailMessage?.type === "ask" && tailMessage.ask && USER_BLOCKING_ASKS.has(tailMessage.ask))
 	}
 
 	async handleActTurnCompleted(): Promise<void> {
-		if (!this.enabled || this.isEvaluatingAct || this.options.getCurrentMode() !== "act" || this.options.isSessionRunning()) {
+		if (
+			!this.enabled ||
+			this.isEvaluatingAct ||
+			this.isHandoffInProgress ||
+			this.options.getCurrentMode() !== "act" ||
+			this.options.isSessionRunning()
+		) {
 			return
 		}
 
@@ -1053,6 +1586,7 @@ export class LocalAiOrchestratorCoordinator {
 		const effort: OrchestratorReasoningEffort = "low"
 		const opStartMs = Date.now()
 		const statusTs = opStartMs
+		const sourceSessionId = this.options.getSessionId()
 		this.startedAt = opStartMs
 		this.setStatus("evaluating_act", "Verifying Act...")
 
@@ -1064,7 +1598,12 @@ export class LocalAiOrchestratorCoordinator {
 		const orchestratorModel = await this.resolveOrchestratorModelId()
 		const { planModelId, actModelId } = this.getPlanAndActModelIds()
 		this.hydratePromptHistoryFromMessages(messages)
-		const pipelineLine = `**Pipeline:** Act \`${actModelId ?? "default"}\` → Supervisor \`${orchestratorModel}\` *(Thinking: ${formatEffortLabel(effort)})* → Plan \`${planModelId ?? "default"}\``
+		const pipelineLine = [
+			`**Pipeline:**`,
+			`  1. **Act:** \`${actModelId ?? "default"}\``,
+			`  2. **Supervisor:** \`${orchestratorModel}\` *(Thinking: ${formatEffortLabel(effort)})*`,
+			`  3. **Plan:** \`${planModelId ?? "default"}\``,
+		].join("\n")
 
 		pushLog(
 			`Received **Act Mode** output from \`${actModelId ?? "default"}\` (${actText.length} chars, ~${estimateTokens(actText)} tok). Starting verification.`,
@@ -1087,6 +1626,8 @@ export class LocalAiOrchestratorCoordinator {
 
 		renderLive("🔄 Verifying work performed in Act Mode and analyzing next steps...")
 
+		let pendingHandoff: PendingAutonomousHandoff | undefined
+
 		try {
 			const { review, metrics } = await this.evaluateActWithLlm(
 				orchestratorModel,
@@ -1107,20 +1648,39 @@ export class LocalAiOrchestratorCoordinator {
 				timestamp: Date.now(),
 			})
 
-			const proposedAction =
-				review.proposedNextAction?.trim() ||
-				(review.completed
-					? "Final integration check or end-to-end testing via Plan Mode."
-					: "Complete the missing items by generating a new plan in Plan Mode.")
+			const rawProposedAction = !isDegenerateProposedAction(review.proposedNextAction)
+				? review.proposedNextAction!.trim()
+				: review.completed
+					? "Run end-to-end verification, check edge cases, and add or expand automated test coverage for the changes completed in the previous task."
+					: "Resolve the remaining pending issues and complete all missing items from the previous task."
+			// Safety net: an autonomous follow-up task must never start by proposing a destructive operation.
+			const proposedAction = findDestructiveOperationInText(rawProposedAction)
+				? "Review the current workspace state and continue the work using only safe, non-destructive operations (no broad deletions, resets or force pushes)."
+				: rawProposedAction
+
+			const willAutoChain = Boolean(this.enabled && proposedAction && this.options.startNextAutonomousTask)
+			const nextChainStep = this.autonomousChainDepth + 1
+			const nextTaskPrompt = willAutoChain
+				? buildAutonomousContinuationPrompt({
+						review,
+						proposedAction,
+						previousGoal: this.lastPromptEvaluation?.objective || this.getActiveUserPrompt(),
+					})
+				: undefined
 
 			pushLog(`ACT VERIFICATION COMPLETED: **${review.completed ? "COMPLETED" : "NEEDS REFINEMENT"}** (**${review.score}/10**).`)
+			if (willAutoChain) {
+				pushLog(
+					`Autonomous chaining active (Step **#${nextChainStep}**) — opening a new **Plan Mode** task for the Proposed Next Change...`,
+				)
+			}
 
 			const callout = buildSupervisorCallout({
 				verdictBadge: review.completed
 					? `✅ ACT WORK VERIFIED AND COMPLETED`
 					: `🛠️ PARTIAL ACT WORK — REQUIRES REFINEMENT`,
 				score: review.score,
-				extraSubtitle: `Act Model: \`${actModelId ?? "default"}\``,
+				extraSubtitle: `Act Model: \`${actModelId ?? "default"}\`${this.autonomousChainDepth > 0 ? ` • Auto-Chain #${this.autonomousChainDepth}` : ""}`,
 				evaluationText: review.summary,
 			})
 
@@ -1129,6 +1689,9 @@ export class LocalAiOrchestratorCoordinator {
 				[
 					callout,
 					`💡 **Proposed Next Change (for Plan Mode \`${planModelId ?? "default"}\`):**\n${proposedAction}`,
+					willAutoChain
+						? `**⚡ Orchestrator Action:** Autonomous mode is active → Opening a new **Plan Mode** conversation (**Step #${nextChainStep}**) with previous context and the Proposed Next Change...`
+						: "",
 					review.verifiedPoints.length > 0
 						? `**Verified Points:**\n${review.verifiedPoints.map((v) => `- ✅ ${v}`).join("\n")}`
 						: "",
@@ -1144,7 +1707,21 @@ export class LocalAiOrchestratorCoordinator {
 					.join("\n\n"),
 			)
 
-			sendWindowsNotification(`AI Supervisor: Act Verification (${review.score}/10)`, `${review.summary} → ${proposedAction}`)
+			sendWindowsNotification(
+				`AI Supervisor: Act Verification (${review.score}/10)`,
+				willAutoChain
+					? `${review.summary} → Auto-starting Task #${nextChainStep}: ${proposedAction}`
+					: `${review.summary} → ${proposedAction}`,
+			)
+
+			if (willAutoChain && nextTaskPrompt) {
+				pendingHandoff = {
+					nextTaskPrompt,
+					summary: review.summary,
+					proposedAction,
+					sourceSessionId,
+				}
+			}
 		} catch (error) {
 			if ((error as Error)?.name === "AbortError") {
 				return
@@ -1164,6 +1741,103 @@ export class LocalAiOrchestratorCoordinator {
 			this.startedAt = undefined
 			this.setStatus("idle")
 		}
+
+		if (pendingHandoff && this.enabled && this.options.startNextAutonomousTask) {
+			await this.launchNextAutonomousTask(pendingHandoff)
+		}
+	}
+
+	private waitForHandoffDelay(delayMs: number, expectedGeneration: number): Promise<boolean> {
+		if (delayMs <= 0) {
+			return Promise.resolve(this.enabled && this.handoffGeneration === expectedGeneration)
+		}
+		return new Promise<boolean>((resolve) => {
+			this.pendingHandoffResolve = resolve
+			this.pendingHandoffTimer = setTimeout(() => {
+				this.pendingHandoffTimer = undefined
+				this.pendingHandoffResolve = undefined
+				resolve(this.enabled && this.handoffGeneration === expectedGeneration)
+			}, delayMs)
+		})
+	}
+
+	private async launchNextAutonomousTask(handoff: PendingAutonomousHandoff): Promise<void> {
+		const startNextTask = this.options.startNextAutonomousTask
+		if (!startNextTask || !this.enabled) {
+			return
+		}
+
+		const myGen = ++this.handoffGeneration
+		this.isHandoffInProgress = true
+
+		try {
+			if (this.autoChainDelayMs > 0) {
+				this.setStatus("evaluating_act", `Next task #${this.autonomousChainDepth + 1}...`)
+				const completedDelay = await this.waitForHandoffDelay(this.autoChainDelayMs, myGen)
+				this.setStatus("idle")
+				if (!completedDelay) {
+					Logger.log("[LocalAiOrchestrator] Autonomous next-task handoff cancelled before launch")
+					return
+				}
+			}
+
+			if (!this.enabled || this.handoffGeneration !== myGen) {
+				Logger.log("[LocalAiOrchestrator] Autonomous next-task handoff aborted (orchestrator disabled or superseded)")
+				return
+			}
+
+			if (this.options.isSessionRunning()) {
+				Logger.log("[LocalAiOrchestrator] Skipping autonomous next-task handoff because a session turn is already running")
+				return
+			}
+
+			const currentSessionId = this.options.getSessionId()
+			if (handoff.sourceSessionId && currentSessionId && currentSessionId !== handoff.sourceSessionId) {
+				Logger.log(
+					`[LocalAiOrchestrator] Skipping autonomous next-task handoff because active session changed (${handoff.sourceSessionId} -> ${currentSessionId})`,
+				)
+				return
+			}
+
+			this.autonomousChainDepth += 1
+			this.recentChainHistory.push({
+				step: this.autonomousChainDepth,
+				summary: normalizeSentence(handoff.summary, 220),
+				proposedAction: normalizeSentence(handoff.proposedAction, 220),
+			})
+			if (this.recentChainHistory.length > 6) {
+				this.recentChainHistory = this.recentChainHistory.slice(-6)
+			}
+			this.lastLaunchedAutonomousPrompt = handoff.nextTaskPrompt
+
+			// Release handoff lock and mark next resetForNewTask() (invoked by initTask -> clearTask)
+			// to preserve chain depth/history while keeping Orchestrator enabled in Plan Mode.
+			this.isHandoffInProgress = false
+			this.preserveChainOnNextReset = true
+			this.notifyStateChanged()
+
+			Logger.log(
+				`[LocalAiOrchestrator] Autonomously launching Plan Mode task #${this.autonomousChainDepth} (${handoff.nextTaskPrompt.length} chars)`,
+			)
+
+			try {
+				await startNextTask(handoff.nextTaskPrompt)
+			} catch (error) {
+				const errMsg = error instanceof Error ? error.message : String(error)
+				Logger.error("[LocalAiOrchestrator] Failed to autonomously launch next Plan Mode task:", error)
+				this.emitInfoMessage(
+					Date.now(),
+					[
+						`## 🛡️ Supervisor Evaluation`,
+						`> ⚠️ **Failed to launch next autonomous Plan Mode task:** \`${errMsg}\``,
+					].join("\n\n"),
+				)
+			} finally {
+				this.preserveChainOnNextReset = false
+			}
+		} finally {
+			this.isHandoffInProgress = false
+		}
 	}
 
 	private async evaluateActWithLlm(
@@ -1176,21 +1850,41 @@ export class LocalAiOrchestratorCoordinator {
 		const systemPrompt = [
 			"You are the supervisory AI Orchestrator in Cline.",
 			"Check whether the work performed in Act Mode meets the objectives of the user's request.",
-			"Respond EXCLUSIVELY with valid JSON (no text outside the JSON):",
+			"RULES:",
+			"1. Write ALL fields (summary, verifiedPoints, issuesOrPending, proposedNextAction) in concise, clear English.",
+			"2. 'summary' must concisely state what was actually accomplished in this task (mentioning concrete files, commands, or outcomes).",
+			"3. 'proposedNextAction' will be used to automatically start the next Plan Mode task while the Orchestrator remains active:",
+			"   - If 'completed' is false or 'issuesOrPending' is non-empty, 'proposedNextAction' MUST directly address the missing/failing items.",
+			"   - If 'completed' is true, 'proposedNextAction' MUST propose the highest-value concrete next engineering step (e.g., end-to-end verification, automated tests, edge-case hardening, Windows/path/error handling, performance/cleanup, or the next logical milestone) without repeating already-completed work from RECENT AUTONOMOUS CHAIN HISTORY.",
+			"   - Never leave 'proposedNextAction' empty or write 'None'.",
+			"4. Respond EXCLUSIVELY with valid JSON (no text outside the JSON):",
 			"{",
 			'  "completed": true,',
 			'  "score": 9,',
-			'  "summary": "Clear and direct assessment of the work performed",',
+			'  "summary": "Clear, concise English summary of what was accomplished in Act Mode",',
 			'  "verifiedPoints": ["Verified point"],',
 			'  "issuesOrPending": [],',
-			'  "proposedNextAction": "Concrete proposal for the next step to generate in Plan Mode"',
+			'  "proposedNextAction": "Concrete, actionable next engineering step for the upcoming Plan Mode task"',
 			"}",
 		].join("\n")
 
+		const recentHistorySection =
+			this.recentChainHistory.length > 0
+				? [
+						"\nRECENT AUTONOMOUS CHAIN HISTORY (already executed — do not repeat completed steps):",
+						...this.recentChainHistory.map(
+							(entry) => `- Step #${entry.step}: ${entry.summary} (Next proposed: ${entry.proposedAction})`,
+						),
+					].join("\n")
+				: ""
+
 		const userContent = [
 			this.getEffectivePromptContextForAudit(),
+			recentHistorySection,
 			`\nWORK EXECUTED BY ACT MODE:\n"""\n${actText.slice(0, 8000)}\n"""`,
-		].join("\n")
+		]
+			.filter(Boolean)
+			.join("\n")
 
 		const metrics = await this.callOrchestratorLlmVerbose({
 			modelId: orchestratorModel,
@@ -1205,21 +1899,36 @@ export class LocalAiOrchestratorCoordinator {
 
 		const parsed = extractFirstJsonObject(metrics.content) || extractFirstJsonObject(metrics.thinkingText)
 		if (!parsed) {
-			const cleanedText = stripThinkingBlocks(metrics.content) || metrics.thinkingText
+			const cleanedText = (stripThinkingBlocks(metrics.content) || metrics.thinkingText || "").trim()
+			const partialCompletedMatch = /"completed"\s*:\s*(true|false)/i.exec(cleanedText)
+			const partialCompleted = partialCompletedMatch ? partialCompletedMatch[1].toLowerCase() === "true" : true
+			const partialSummaryMatch = /"summary"\s*:\s*"((?:[^"\\]|\\.)*)/i.exec(cleanedText)
+			const extractedSummary = partialSummaryMatch
+				? partialSummaryMatch[1].replace(/\\"/g, '"').replace(/\\n/g, " ").trim()
+				: cleanedText.startsWith("{")
+					? ""
+					: cleanedText.slice(0, 320)
 			return {
 				review: {
-					completed: true,
-					score: 8,
-					summary: cleanedText.slice(0, 500) || "Work successfully verified.",
-					verifiedPoints: ["Work completed in Act Mode"],
-					issuesOrPending: [],
-					proposedNextAction: "Switch to Plan Mode to plan any refinements or new requirements.",
+					completed: partialCompleted,
+					score: partialCompleted ? 8 : 5,
+					summary:
+						extractedSummary ||
+						(partialCompleted
+							? "Work completed in Act Mode."
+							: "Previous Act Mode step was incomplete or interrupted."),
+					verifiedPoints: partialCompleted ? ["Work completed in Act Mode"] : [],
+					issuesOrPending: partialCompleted ? [] : ["Previous Act Mode step did not complete cleanly."],
+					proposedNextAction: partialCompleted
+						? "Verify the changes end-to-end, check edge cases, and add or expand test coverage in Plan Mode."
+						: "Inspect the workspace state and complete the unfinished changes from the previous task.",
 				},
 				metrics,
 			}
 		}
 
 		const completed = Boolean(parsed.completed)
+		const rawProposed = typeof parsed.proposedNextAction === "string" ? parsed.proposedNextAction.trim() : ""
 		return {
 			review: {
 				completed,
@@ -1241,17 +1950,24 @@ export class LocalAiOrchestratorCoordinator {
 				issuesOrPending: Array.isArray(parsed.issuesOrPending)
 					? parsed.issuesOrPending.filter((i): i is string => typeof i === "string" && i.trim().length > 0)
 					: [],
-				proposedNextAction:
-					typeof parsed.proposedNextAction === "string" && parsed.proposedNextAction.trim()
-						? parsed.proposedNextAction.trim()
-						: "Generate a plan in Plan Mode for the next steps or final verification.",
+				proposedNextAction: !isDegenerateProposedAction(rawProposed)
+					? rawProposed
+					: completed
+						? "Run end-to-end verification, review edge cases, and expand automated test coverage for the completed changes."
+						: "Complete the remaining pending items and fix any unresolved issues from the previous Act Mode execution.",
 			},
 			metrics,
 		}
 	}
 
 	async handlePlanTurnCompleted(): Promise<void> {
-		if (!this.enabled || this.isEvaluatingPlan || this.options.getCurrentMode() !== "plan" || this.options.isSessionRunning()) {
+		if (
+			!this.enabled ||
+			this.isEvaluatingPlan ||
+			this.isHandoffInProgress ||
+			this.options.getCurrentMode() !== "plan" ||
+			this.options.isSessionRunning()
+		) {
 			return
 		}
 
@@ -1287,7 +2003,12 @@ export class LocalAiOrchestratorCoordinator {
 		const { planModelId, actModelId } = this.getPlanAndActModelIds()
 		this.hydratePromptHistoryFromMessages(messages)
 
-		const pipelineLine = `**Pipeline:** Plan \`${planModelId ?? "default"}\` → Supervisor \`${orchestratorModel}\` *(Thinking: ${formatEffortLabel(effort)})* → Act \`${actModelId ?? "default"}\``
+		const pipelineLine = [
+			`**Pipeline:**`,
+			`  1. **Plan:** \`${planModelId ?? "default"}\``,
+			`  2. **Supervisor:** \`${orchestratorModel}\` *(Thinking: ${formatEffortLabel(effort)})*`,
+			`  3. **Act:** \`${actModelId ?? "default"}\``,
+		].join("\n")
 		const metaLine = `**Plan Size:** \`${planChars} chars\` (\`~${planTokens} tok\`)${planDurationMs ? ` • **Plan Time:** \`${formatDuration(planDurationMs)}\`` : ""}`
 
 		pushLog(`Received Plan from \`${planModelId ?? "default"}\` (${planChars} chars, ~${planTokens} tok). Starting audit.`)
@@ -1311,13 +2032,12 @@ export class LocalAiOrchestratorCoordinator {
 		renderLive("🔄 Evaluating Plan coherence, completeness, and safety...")
 
 		try {
-			const { decision, metrics } = await this.evaluatePlanWithLlm(
-				orchestratorModel,
-				planText,
-				effort,
-				pushLog,
-				renderLive,
-			)
+			const evaluated = await this.evaluatePlanWithLlm(orchestratorModel, planText, effort, pushLog, renderLive)
+			const metrics = evaluated.metrics
+			const decision = applyPlanSafetyGuard(evaluated.decision, planText)
+			if (decision !== evaluated.decision) {
+				pushLog(`SAFETY GUARD: destructive operation detected in the plan — verdict overridden (score ${decision.score}/10).`)
+			}
 			if (!this.enabled) {
 				return
 			}
@@ -1333,7 +2053,11 @@ export class LocalAiOrchestratorCoordinator {
 
 			if (decision.valid) {
 				this.planRevisionCount = 0
-				const shouldTriggerAct = !this.isCurrentTaskInformational && decision.requiresActExecution !== false
+				const explicitlyRequestsActSwitch = /\bswitch to act mode\b/i.test(planText)
+				const shouldTriggerAct =
+					this.autonomousChainDepth > 0 ||
+					explicitlyRequestsActSwitch ||
+					(!this.isCurrentTaskInformational && decision.requiresActExecution !== false)
 
 				if (!shouldTriggerAct) {
 					this.setLastEvaluation({
@@ -1508,7 +2232,9 @@ export class LocalAiOrchestratorCoordinator {
 					timestamp: Date.now(),
 				})
 
-				const shouldTriggerAct = !this.isCurrentTaskInformational && decision.requiresActExecution !== false
+				const shouldTriggerAct =
+					this.autonomousChainDepth > 0 ||
+					(!this.isCurrentTaskInformational && decision.requiresActExecution !== false)
 				const callout = buildSupervisorCallout({
 					verdictBadge: `🟡 PLAN ACCEPTED WITH RESERVATIONS (Limit ${this.maxPlanRevisions}/${this.maxPlanRevisions})`,
 					score: decision.score,
@@ -1623,7 +2349,7 @@ export class LocalAiOrchestratorCoordinator {
 			"RULES:",
 			'1. If the plan is reasonable, coherent, and executable (even if imperfect), set "valid": true.',
 			'2. Reject the plan ("valid": false) ONLY if it is off-track, incomplete on essential requirements, or destructive.',
-			'3. Set "requiresActExecution": false ONLY if the user request was a purely informational question and the Plan Mode response has already answered it completely without needing file edits or commands in Act Mode. Otherwise set "requiresActExecution": true.',
+			'3. Set "requiresActExecution": false ONLY if the user directly asked a purely conversational/informational question (e.g., "do I need to push?") and the Plan Mode response has already answered it completely without needing any file edits, builds, tests, or commands in Act Mode. Otherwise ALWAYS set "requiresActExecution": true.',
 			"4. Respond EXCLUSIVELY with valid JSON (no text outside the JSON):",
 			"{",
 			'  "valid": true,',
@@ -1877,9 +2603,9 @@ export class LocalAiOrchestratorCoordinator {
 			this.setStatus(currentStatus, "Unloading VRAM...")
 			onLiveUpdate(`🧹 Unloading \`${otherLoaded.join(", ")}\` from VRAM...`)
 			const unloadStart = Date.now()
-			await this.freeGatewayVram()
+			await this.freeGatewayVramAndWait(modelId, 16_000)
 			vramUnloadBeforeMs = Date.now() - unloadStart
-			pushLog(`VRAM freed in **${formatDuration(vramUnloadBeforeMs)}**.`)
+			pushLog(`VRAM freed and verified in **${formatDuration(vramUnloadBeforeMs)}**.`)
 		} else if (previouslyLoadedModels.some((m) => m.toLowerCase() === modelId.toLowerCase())) {
 			pushLog(`Model \`${modelId}\` already warm in VRAM (${formatDuration(vramCheckMs)}).`)
 		} else {
@@ -1903,7 +2629,14 @@ export class LocalAiOrchestratorCoordinator {
 
 		const abortController = new AbortController()
 		this.activeAbortController = abortController
+		// Overall 180s safety cap + 75s first-token (TTFT/model-swap) watchdog so a stuck model swap never hangs infinitely.
 		const timeout = setTimeout(() => abortController.abort(), 180_000)
+		const ttftWatchdog = setTimeout(() => {
+			if (firstTokenAtMs === 0) {
+				Logger.warn(`[LocalAiOrchestrator] TTFT / model-swap watchdog (75s) triggered for '${modelId}'; aborting stuck swap`)
+				abortController.abort()
+			}
+		}, 75_000)
 
 		const getCombinedThinking = () =>
 			[reasoningAccumulated.trim(), extractThinkingBlocks(contentAccumulated)].filter(Boolean).join("\n").trim()
@@ -2109,13 +2842,14 @@ export class LocalAiOrchestratorCoordinator {
 
 			tickerActive = false
 			clearInterval(tickerTimer)
+			clearTimeout(ttftWatchdog)
 			this.setStatus(currentStatus, "Releasing VRAM...")
 			onLiveUpdate(`🧹 Releasing VRAM for \`${modelId}\`...`, finalThinking, finalCleanContent)
 			const unloadAfterStart = Date.now()
-			await this.freeGatewayVram()
+			await this.freeGatewayVramAndWait(undefined, 16_000)
 			didUnloadAfter = true
 			vramUnloadAfterMs = Date.now() - unloadAfterStart
-			pushLog(`VRAM released in **${formatDuration(vramUnloadAfterMs)}**.`)
+			pushLog(`VRAM released and verified in **${formatDuration(vramUnloadAfterMs)}**.`)
 
 			return {
 				content: finalCleanContent,
@@ -2138,11 +2872,12 @@ export class LocalAiOrchestratorCoordinator {
 			tickerActive = false
 			clearInterval(tickerTimer)
 			clearTimeout(timeout)
+			clearTimeout(ttftWatchdog)
 			if (this.activeAbortController === abortController) {
 				this.activeAbortController = undefined
 			}
 			if (!didUnloadAfter) {
-				await this.freeGatewayVram()
+				await this.freeGatewayVramAndWait(undefined, 16_000)
 			}
 		}
 	}
@@ -2150,15 +2885,34 @@ export class LocalAiOrchestratorCoordinator {
 	private async probeLoadedGatewayModels(): Promise<string[]> {
 		try {
 			const controller = new AbortController()
-			const timeout = setTimeout(() => controller.abort(), 2000)
+			const timeout = setTimeout(() => controller.abort(), 2500)
 			const statusRes = await fetch(`${this.gatewayBaseUrl}/_localai/status`, { signal: controller.signal })
 			clearTimeout(timeout)
 			if (statusRes.ok) {
 				const statusData = (await statusRes.json()) as { llm?: { loadedModels?: string[] } }
-				return statusData?.llm?.loadedModels ?? []
+				if (Array.isArray(statusData?.llm?.loadedModels)) {
+					return statusData.llm.loadedModels
+				}
 			}
 		} catch { }
 		return []
+	}
+
+	private async probeLoadedGatewayModelsOrNull(): Promise<string[] | null> {
+		try {
+			const controller = new AbortController()
+			const timeout = setTimeout(() => controller.abort(), 2500)
+			const statusRes = await fetch(`${this.gatewayBaseUrl}/_localai/status`, { signal: controller.signal })
+			clearTimeout(timeout)
+			if (statusRes.ok) {
+				const statusData = (await statusRes.json()) as { llm?: { loadedModels?: string[] } }
+				if (Array.isArray(statusData?.llm?.loadedModels)) {
+					return statusData.llm.loadedModels
+				}
+				return []
+			}
+		} catch { }
+		return null
 	}
 
 	private async probePromptProgress(): Promise<number | null> {
@@ -2177,10 +2931,41 @@ export class LocalAiOrchestratorCoordinator {
 		return null
 	}
 
-	private async freeGatewayVram(): Promise<void> {
+	/**
+	 * Requests `/_localai/free-vram` and polls `/_localai/status` until no conflicting LLM remains in VRAM
+	 * (mirroring manual "Liberare VRAM (Unload Modelli)" in LocalAITray).
+	 */
+	private async freeGatewayVramAndWait(allowedModelId?: string, maxWaitMs = 15_000): Promise<void> {
+		const deadline = Date.now() + maxWaitMs
+		const allowedLower = allowedModelId?.trim().toLowerCase()
+
+		await this.sendFreeGatewayVramPost(Math.min(maxWaitMs, 16_000))
+
+		let retryPostSent = false
+		while (Date.now() < deadline) {
+			const loaded = await this.probeLoadedGatewayModelsOrNull()
+			if (loaded === null) {
+				// Gateway does not expose /_localai/status (or unit-test mock); single POST is sufficient.
+				return
+			}
+			const conflicting = allowedLower
+				? loaded.filter((m) => m.toLowerCase() !== allowedLower)
+				: loaded
+			if (conflicting.length === 0) {
+				return
+			}
+			if (!retryPostSent && deadline - Date.now() < maxWaitMs - 1500) {
+				retryPostSent = true
+				await this.sendFreeGatewayVramPost(6000)
+			}
+			await new Promise((resolve) => setTimeout(resolve, 150))
+		}
+	}
+
+	private async sendFreeGatewayVramPost(timeoutMs = 15_000): Promise<void> {
 		try {
 			const controller = new AbortController()
-			const timeout = setTimeout(() => controller.abort(), 4000)
+			const timeout = setTimeout(() => controller.abort(), timeoutMs)
 			await fetch(`${this.gatewayBaseUrl}/_localai/free-vram`, { method: "POST", signal: controller.signal })
 			clearTimeout(timeout)
 		} catch { }

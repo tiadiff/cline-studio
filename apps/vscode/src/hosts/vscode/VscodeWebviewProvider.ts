@@ -139,7 +139,7 @@ export class VscodeWebviewProvider extends WebviewProvider implements vscode.Web
 		try {
 			const buildInfo = require("../../build-info.json")
 			if (buildInfo?.build) {
-				webviewView.title = `Cline #${buildInfo.build}`
+				webviewView.title = `Cline Studio #${buildInfo.build}`
 			}
 		} catch {
 			// ignore reading error
@@ -203,9 +203,15 @@ export class VscodeWebviewProvider extends WebviewProvider implements vscode.Web
 				break
 			}
 			case "studio_get_workspace_panes": {
-				const showExplorerAndEditor = vscode.workspace
-					.getConfiguration("cline")
-					.get<boolean>("showExplorerAndEditor", true)
+				const studioConfig = vscode.workspace.getConfiguration("cline-studio")
+				const inspected = studioConfig.inspect<boolean>("showExplorerAndEditor")
+				const hasStudioSetting =
+					inspected?.workspaceFolderValue !== undefined ||
+					inspected?.workspaceValue !== undefined ||
+					inspected?.globalValue !== undefined
+				const showExplorerAndEditor = hasStudioSetting
+					? studioConfig.get<boolean>("showExplorerAndEditor", true)
+					: vscode.workspace.getConfiguration("cline").get<boolean>("showExplorerAndEditor", true)
 				await this.postMessageToWebview({
 					type: "studio_workspace_panes_state",
 					showExplorerAndEditor,
@@ -215,9 +221,9 @@ export class VscodeWebviewProvider extends WebviewProvider implements vscode.Web
 			case "studio_set_workspace_panes": {
 				const show = message.showExplorerAndEditor !== false
 				await vscode.workspace
-					.getConfiguration("cline")
+					.getConfiguration("cline-studio")
 					.update("showExplorerAndEditor", show, vscode.ConfigurationTarget.Global)
-				await vscode.commands.executeCommand("cline.applyStudioLayout", show)
+				await vscode.commands.executeCommand("cline-studio.applyStudioLayout", show)
 				await this.postMessageToWebview({
 					type: "studio_workspace_panes_state",
 					showExplorerAndEditor: show,
@@ -332,7 +338,7 @@ export class VscodeWebviewProvider extends WebviewProvider implements vscode.Web
 		try {
 			const buildInfo = require("../../build-info.json")
 			if (buildInfo?.build) {
-				panel.title = `Cline #${buildInfo.build}`
+				panel.title = `Cline Studio #${buildInfo.build}`
 			}
 		} catch {
 			// ignore reading error

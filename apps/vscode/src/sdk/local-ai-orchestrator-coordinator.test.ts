@@ -1,7 +1,11 @@
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import type { ClineMessage } from "@shared/ExtensionMessage"
 import {
+	applyPlanSafetyGuard,
+	buildAutonomousContinuationPrompt,
+	findDestructiveOperationInText,
 	LocalAiOrchestratorCoordinator,
+	ORCHESTRATOR_AUTONOMOUS_CONTEXT_PREFIX,
 	ORCHESTRATOR_REVISION_PREFIX,
 } from "./local-ai-orchestrator-coordinator"
 
@@ -9,32 +13,44 @@ describe("LocalAiOrchestratorCoordinator", () => {
 	let emittedMessages: ClineMessage[]
 	let triggerActMode: () => Promise<void>
 	let sendPlanRevisionPrompt: (prompt: string) => Promise<void>
+	let startNextAutonomousTask: (prompt: string) => Promise<void>
 	let postStateToWebview: () => Promise<void>
-	let triggerActModeMock: ReturnType<typeof vi.fn>
-	let sendPlanRevisionPromptMock: ReturnType<typeof vi.fn>
-	let postStateToWebviewMock: ReturnType<typeof vi.fn>
+	let triggerActModeMock: ReturnType<typeof vi.fn<() => Promise<void>>>
+	let sendPlanRevisionPromptMock: ReturnType<typeof vi.fn<(prompt: string) => Promise<void>>>
+	let startNextAutonomousTaskMock: ReturnType<typeof vi.fn<(prompt: string) => Promise<void>>>
+	let postStateToWebviewMock: ReturnType<typeof vi.fn<() => Promise<void>>>
 	let currentMode: "plan" | "act"
+	let currentSessionId: string
+	let isRunning: boolean
 	let clineMessages: ClineMessage[]
 	let planModelId: string
 	let actModelId: string
 
 	beforeEach(() => {
 		emittedMessages = []
-		triggerActModeMock = vi.fn().mockResolvedValue(undefined)
-		sendPlanRevisionPromptMock = vi.fn().mockResolvedValue(undefined)
-		postStateToWebviewMock = vi.fn().mockResolvedValue(undefined)
+		triggerActModeMock = vi.fn<() => Promise<void>>().mockResolvedValue(undefined)
+		sendPlanRevisionPromptMock = vi.fn<(prompt: string) => Promise<void>>().mockResolvedValue(undefined)
+		startNextAutonomousTaskMock = vi.fn<(prompt: string) => Promise<void>>().mockResolvedValue(undefined)
+		postStateToWebviewMock = vi.fn<() => Promise<void>>().mockResolvedValue(undefined)
 		triggerActMode = () => triggerActModeMock()
 		sendPlanRevisionPrompt = (prompt: string) => sendPlanRevisionPromptMock(prompt)
+		startNextAutonomousTask = (prompt: string) => startNextAutonomousTaskMock(prompt)
 		postStateToWebview = () => postStateToWebviewMock()
 		currentMode = "plan"
+		currentSessionId = "test-session"
+		isRunning = false
 		clineMessages = []
 		planModelId = "Qwen3.6-27B-CoderX-48K-115toks"
 		actModelId = "Qwen3.6-27B-CoderX-32K-125toks"
 	})
 
-	function createCoordinator(initialEnabled = true) {
+	function createCoordinator(
+		initialEnabled = true,
+		overrides?: { autoChainDelayMs?: number; startNextAutonomousTask?: (prompt: string) => Promise<void> },
+	) {
 		return new LocalAiOrchestratorCoordinator({
 			initialEnabled,
+			autoChainDelayMs: overrides?.autoChainDelayMs ?? 0,
 			getApiConfiguration: () => ({
 				openAiBaseUrl: "http://127.0.0.1:8080/v1",
 				openAiApiKey: "local",
@@ -46,14 +62,18 @@ describe("LocalAiOrchestratorCoordinator", () => {
 				currentMode = "plan"
 			},
 			getClineMessages: () => clineMessages,
-			getSessionId: () => "test-session",
-			isSessionRunning: () => false,
+			getSessionId: () => currentSessionId,
+			isSessionRunning: () => isRunning,
 			emitMessage: (msg) => {
 				emittedMessages.push(msg)
 			},
 			postStateToWebview,
 			triggerActMode,
 			sendPlanRevisionPrompt,
+			startNextAutonomousTask:
+				overrides && "startNextAutonomousTask" in overrides
+					? overrides.startNextAutonomousTask
+					: startNextAutonomousTask,
 		})
 	}
 
@@ -258,9 +278,9 @@ describe("LocalAiOrchestratorCoordinator", () => {
 		}) as any
 
 		const coordinator = createCoordinator(true)
-		// maxPlanRevisions is 3 by default; simulate having already performed 3 revisions
-		;(coordinator as any).planRevisionCount = 3
-		;(coordinator as any).initialUserPrompt = "Crea un endpoint di login"
+			// maxPlanRevisions is 3 by default; simulate having already performed 3 revisions
+			; (coordinator as any).planRevisionCount = 3
+			; (coordinator as any).initialUserPrompt = "Crea un endpoint di login"
 
 		clineMessages = [
 			{ ts: 100, type: "say", say: "task", text: "Crea un endpoint di login", partial: false },
@@ -309,8 +329,8 @@ describe("LocalAiOrchestratorCoordinator", () => {
 		}) as any
 
 		const coordinator = createCoordinator(true)
-		;(coordinator as any).planRevisionCount = 3
-		;(coordinator as any).initialUserPrompt = "Crea un endpoint di login"
+			; (coordinator as any).planRevisionCount = 3
+			; (coordinator as any).initialUserPrompt = "Crea un endpoint di login"
 
 		clineMessages = [
 			{ ts: 100, type: "say", say: "task", text: "Crea un endpoint di login", partial: false },
@@ -331,7 +351,7 @@ describe("LocalAiOrchestratorCoordinator", () => {
 		expect(emittedMessages[emittedMessages.length - 1].text).toContain("PLAN BLOCKED — USER INTERVENTION REQUIRED")
 	})
 
-	it("checks completed Act work and proposes next modification for Plan mode", async () => {
+	it("checks completed Act work, proposes next modification, and automatically launches a new Plan Mode task when enabled", async () => {
 		global.fetch = vi.fn().mockImplementation(async (url: string) => {
 			if (String(url).endsWith("/chat/completions")) {
 				return {
@@ -343,10 +363,11 @@ describe("LocalAiOrchestratorCoordinator", () => {
 									content: JSON.stringify({
 										completed: true,
 										score: 9,
-										summary: "Endpoint di login creato e test di autenticazione completati con successo.",
-										verifiedPoints: ["Creato auth router", "Aggiunto JWT middleware"],
+										summary: "Login endpoint created and authentication tests passed.",
+										verifiedPoints: ["Created auth router", "Added JWT middleware"],
 										issuesOrPending: [],
-										proposedNextAction: "Aggiungere endpoint di refresh token e logout.",
+										proposedNextAction:
+											"Plan Mode to verify the correct log directory structure and provide a robust method to run the shader_profiler binary or parse its output, handling Windows path escaping.",
 									}),
 								},
 							},
@@ -360,12 +381,12 @@ describe("LocalAiOrchestratorCoordinator", () => {
 		const coordinator = createCoordinator(true)
 		currentMode = "act"
 		clineMessages = [
-			{ ts: 100, type: "say", say: "task", text: "Crea un endpoint di login", partial: false },
+			{ ts: 100, type: "say", say: "task", text: "Create a login endpoint", partial: false },
 			{
 				ts: 300,
 				type: "say",
 				say: "completion_result",
-				text: "Ho implementato l'endpoint di login con successo.",
+				text: "Implemented the login endpoint and verified auth tests.",
 				partial: false,
 			},
 		]
@@ -373,6 +394,510 @@ describe("LocalAiOrchestratorCoordinator", () => {
 		await coordinator.handleTurnCompleted()
 
 		expect(emittedMessages[emittedMessages.length - 1].text).toContain("ACT WORK VERIFIED AND COMPLETED")
-		expect(emittedMessages[emittedMessages.length - 1].text).toContain("Aggiungere endpoint di refresh token e logout")
+		expect(emittedMessages[emittedMessages.length - 1].text).toContain("shader_profiler binary")
+		expect(emittedMessages[emittedMessages.length - 1].text).toContain("Autonomous mode is active")
+
+		expect(startNextAutonomousTaskMock).toHaveBeenCalledTimes(1)
+		const launchedPrompt = startNextAutonomousTaskMock.mock.calls[0][0] as string
+		expect(launchedPrompt).toContain(ORCHESTRATOR_AUTONOMOUS_CONTEXT_PREFIX)
+		expect(launchedPrompt).toContain("Login endpoint created and authentication tests passed.")
+		expect(launchedPrompt).toContain("Created auth router; Added JWT middleware")
+		expect(launchedPrompt).toContain(
+			"Plan Mode to verify the correct log directory structure and provide a robust method to run the shader_profiler binary or parse its output, handling Windows path escaping.",
+		)
+		expect(launchedPrompt).toContain("Start in Plan Mode:")
+		expect(coordinator.getStateSnapshot().autonomousChainStep).toBe(1)
+	})
+
+	it("chains multiple consecutive tasks end-to-end (Plan -> Act -> New Plan Task -> Act -> New Plan Task) without stopping while enabled", async () => {
+		let actEvalCount = 0
+		const recordedActAuditPrompts: string[] = []
+
+		global.fetch = vi.fn().mockImplementation(async (url: string, init?: RequestInit) => {
+			const u = String(url)
+			if (u.endsWith("/models")) {
+				return {
+					ok: true,
+					json: async () => ({ data: [{ id: "Qwen3.6-35B-Coding-Avanzato-60toks" }] }),
+				}
+			}
+			if (u.endsWith("/chat/completions")) {
+				const body = JSON.parse(String(init?.body ?? "{}")) as {
+					messages?: Array<{ role: string; content: string }>
+				}
+				const sys = body.messages?.[0]?.content ?? ""
+				const usr = body.messages?.[1]?.content ?? ""
+
+				if (sys.includes("operational technical specification")) {
+					return {
+						ok: true,
+						json: async () => ({
+							choices: [
+								{
+									message: {
+										content: JSON.stringify({
+											isClear: true,
+											qualityScore: 9,
+											objective: "Inspect shader_profiler log directory and fix Windows path escaping",
+											requirements: ["Verify log directory", "Fix Windows escaping"],
+											acceptanceCriteria: ["Tests pass"],
+											planningGuidance: "Inspect files in Plan Mode then produce concrete edits.",
+										}),
+									},
+								},
+							],
+						}),
+					}
+				}
+				if (sys.includes("Verify whether the Plan adequately addresses")) {
+					return {
+						ok: true,
+						json: async () => ({
+							choices: [
+								{
+									message: {
+										content: JSON.stringify({
+											valid: true,
+											// Even if a local LLM mistakenly returns false on an autonomous chained task,
+											// autonomous tasks must still proceed to Act Mode!
+											requiresActExecution: false,
+											score: 9,
+											reasoning: "Plan cleanly covers log verification and path escaping.",
+											strengths: ["Covers Windows paths"],
+											missingPoints: [],
+											suggestedModifications: [],
+										}),
+									},
+								},
+							],
+						}),
+					}
+				}
+				// Act evaluation
+				actEvalCount += 1
+				recordedActAuditPrompts.push(usr)
+				return {
+					ok: true,
+					json: async () => ({
+						choices: [
+							{
+								message: {
+									content: JSON.stringify({
+										completed: true,
+										score: 9,
+										summary:
+											actEvalCount === 1
+												? "Built shader_profiler wrapper with initial Windows log lookup."
+												: "Hardened Windows path escaping and verified log directory parser.",
+										verifiedPoints: [
+											actEvalCount === 1 ? "Built wrapper script" : "Added escaping unit tests",
+										],
+										issuesOrPending:
+											actEvalCount === 1 ? ["Path escaping fails with spaces on Windows"] : [],
+										proposedNextAction:
+											actEvalCount === 1
+												? "Harden Windows path escaping and add unit tests for spaces in log directories."
+												: "Benchmark shader_profiler end-to-end output parsing and add CI regression checks.",
+									}),
+								},
+							},
+						],
+					}),
+				}
+			}
+			return { ok: true, json: async () => ({ ok: true }) }
+		}) as any
+
+		const launchedTasks: Array<{ sessionId: string; mode: string; prompt: string }> = []
+		let coordinator!: LocalAiOrchestratorCoordinator
+
+		coordinator = createCoordinator(true, {
+			autoChainDelayMs: 0,
+			startNextAutonomousTask: async (nextPrompt: string) => {
+				// Mirror SdkController.initTask -> clearTask -> resetForNewTask -> setMode("plan") -> evaluateUserPrompt
+				coordinator.resetForNewTask()
+				currentMode = "plan"
+				currentSessionId = `session-${launchedTasks.length + 2}`
+				launchedTasks.push({ sessionId: currentSessionId, mode: currentMode, prompt: nextPrompt })
+				clineMessages = [{ ts: 1000, type: "say", say: "task", text: nextPrompt, partial: false }]
+				const evaluated = await coordinator.evaluateUserPrompt(nextPrompt, nextPrompt)
+				expect(evaluated).toContain("<orchestrator_evaluation>")
+			},
+		})
+
+		// Task 1 finishes Act Mode
+		currentSessionId = "session-1"
+		currentMode = "act"
+		clineMessages = [
+			{ ts: 100, type: "say", say: "task", text: "Build shader profiler runner", partial: false },
+			{ ts: 200, type: "say", say: "completion_result", text: "Built initial shader_profiler runner.", partial: false },
+		]
+		await coordinator.handleTurnCompleted()
+
+		expect(launchedTasks).toHaveLength(1)
+		expect(launchedTasks[0].mode).toBe("plan")
+		expect(launchedTasks[0].prompt).toContain("Built shader_profiler wrapper")
+		expect(launchedTasks[0].prompt).toContain("Harden Windows path escaping")
+		expect(coordinator.isEnabled()).toBe(true)
+		expect(coordinator.getStateSnapshot().autonomousChainStep).toBe(1)
+
+		// Task 2 runs in Plan Mode -> Orchestrator approves -> triggers Act Mode
+		clineMessages.push({
+			ts: 1200,
+			type: "say",
+			say: "plan_completion_result",
+			text: "1. Escape Windows paths with execFile\n2. Add unit tests for spaced directories",
+			partial: false,
+		})
+		await coordinator.handleTurnCompleted()
+		expect(triggerActModeMock).toHaveBeenCalledTimes(1)
+
+		// Task 2 runs in Act Mode and finishes -> Orchestrator evaluates Act (with Step #1 in recent chain history!) -> launches Task 3!
+		currentMode = "act"
+		clineMessages.push({
+			ts: 1500,
+			type: "say",
+			say: "completion_result",
+			text: "Fixed Windows path escaping and all tests pass.",
+			partial: false,
+		})
+		await coordinator.handleTurnCompleted()
+
+		expect(launchedTasks).toHaveLength(2)
+		expect(launchedTasks[1].mode).toBe("plan")
+		expect(launchedTasks[1].prompt).toContain("Hardened Windows path escaping")
+		expect(launchedTasks[1].prompt).toContain("Benchmark shader_profiler end-to-end")
+		// Ensure Task 3 does not recursively nest Task 1's preamble
+		expect(launchedTasks[1].prompt.match(/Context from the previous task:/g)?.length).toBe(1)
+		// Ensure Step #2's Act evaluation saw recent autonomous history so it avoids repeating work
+		expect(recordedActAuditPrompts[1]).toContain("RECENT AUTONOMOUS CHAIN HISTORY")
+		expect(recordedActAuditPrompts[1]).toContain("Step #1:")
+		expect(coordinator.getStateSnapshot().autonomousChainStep).toBe(2)
+
+		// Manual New Task resets chain depth back to 0 (undefined in snapshot)
+		coordinator.resetForNewTask()
+		expect(coordinator.getStateSnapshot().autonomousChainStep).toBeUndefined()
+	})
+
+	it("cancels autonomous next-task launch if the user unchecks Orchestrator or switches session during the handoff delay", async () => {
+		global.fetch = vi.fn().mockImplementation(async (url: string) => {
+			if (String(url).endsWith("/chat/completions")) {
+				return {
+					ok: true,
+					json: async () => ({
+						choices: [
+							{
+								message: {
+									content: JSON.stringify({
+										completed: true,
+										score: 9,
+										summary: "Finished implementing feature X.",
+										verifiedPoints: ["Feature X works"],
+										issuesOrPending: [],
+										proposedNextAction: "Add integration tests for feature X.",
+									}),
+								},
+							},
+						],
+					}),
+				}
+			}
+			return { ok: true, json: async () => ({ data: [{ id: "Qwen3.6-35B-Coding-Avanzato-60toks" }] }) }
+		}) as any
+
+		// Case 1: User toggles Orchestrator OFF during handoff delay
+		const coordinator = createCoordinator(true, { autoChainDelayMs: 60 })
+		currentMode = "act"
+		currentSessionId = "session-cancel-off"
+		clineMessages = [
+			{ ts: 100, type: "say", say: "task", text: "Implement feature X", partial: false },
+			{ ts: 300, type: "say", say: "completion_result", text: "Done feature X.", partial: false },
+		]
+
+		const turnPromise = coordinator.handleTurnCompleted()
+		await new Promise((r) => setTimeout(r, 15))
+		coordinator.setEnabled(false)
+		await turnPromise
+
+		expect(startNextAutonomousTaskMock).not.toHaveBeenCalled()
+		expect(coordinator.getStateSnapshot().autonomousChainStep).toBeUndefined()
+
+		// Case 2: User switches to another task in History during handoff delay
+		const coordinator2 = createCoordinator(true, { autoChainDelayMs: 60 })
+		currentMode = "act"
+		currentSessionId = "session-original"
+		clineMessages = [
+			{ ts: 100, type: "say", say: "task", text: "Implement feature Y", partial: false },
+			{ ts: 300, type: "say", say: "completion_result", text: "Done feature Y.", partial: false },
+		]
+
+		const turnPromise2 = coordinator2.handleTurnCompleted()
+		await new Promise((r) => setTimeout(r, 15))
+		currentSessionId = "session-opened-from-history"
+		await turnPromise2
+
+		expect(startNextAutonomousTaskMock).not.toHaveBeenCalled()
+	})
+
+	it("synthesizes a concrete fallback next task when LLM outputs degenerate 'None' proposedNextAction, and stops safely on LLM error", async () => {
+		global.fetch = vi.fn().mockImplementation(async (url: string) => {
+			if (String(url).endsWith("/chat/completions")) {
+				return {
+					ok: true,
+					json: async () => ({
+						choices: [
+							{
+								message: {
+									content: JSON.stringify({
+										completed: true,
+										score: 10,
+										summary: "All build scripts updated.",
+										verifiedPoints: ["Updated scripts"],
+										issuesOrPending: [],
+										proposedNextAction: "None",
+									}),
+								},
+							},
+						],
+					}),
+				}
+			}
+			return { ok: true, json: async () => ({ data: [{ id: "Qwen3.6-35B-Coding-Avanzato-60toks" }] }) }
+		}) as any
+
+		const coordinator = createCoordinator(true)
+		currentMode = "act"
+		clineMessages = [
+			{ ts: 100, type: "say", say: "task", text: "Update build scripts", partial: false },
+			{ ts: 300, type: "say", say: "completion_result", text: "Updated all build scripts.", partial: false },
+		]
+
+		await coordinator.handleTurnCompleted()
+		expect(startNextAutonomousTaskMock).toHaveBeenCalledTimes(1)
+		const fallbackPrompt = startNextAutonomousTaskMock.mock.calls[0][0] as string
+		expect(fallbackPrompt).toContain("All build scripts updated.")
+		expect(fallbackPrompt).not.toContain("Proposed Next Change): None")
+		expect(fallbackPrompt).toContain("end-to-end verification")
+
+		// Error safety valve: if supervisor LLM fails with HTTP 500, do NOT launch a broken next task
+		startNextAutonomousTaskMock.mockClear()
+		global.fetch = vi.fn().mockImplementation(async (url: string) => {
+			if (String(url).endsWith("/chat/completions")) {
+				return { ok: false, status: 500, text: async () => "Gateway down" }
+			}
+			return { ok: true, json: async () => ({ data: [{ id: "Qwen3.6-35B-Coding-Avanzato-60toks" }] }) }
+		}) as any
+
+		clineMessages = [
+			{ ts: 400, type: "say", say: "task", text: "Another task", partial: false },
+			{ ts: 500, type: "say", say: "completion_result", text: "Done another task.", partial: false },
+		]
+		await coordinator.handleTurnCompleted()
+		expect(startNextAutonomousTaskMock).not.toHaveBeenCalled()
+	})
+
+	it("formats buildAutonomousContinuationPrompt concisely without duplicating summary text", () => {
+		const prompt = buildAutonomousContinuationPrompt({
+			review: {
+				completed: false,
+				score: 7,
+				summary: "Added shader_profiler CLI wrapper, but Windows path escaping failed on spaces.",
+				verifiedPoints: ["Added shader_profiler CLI wrapper", "Parsed basic stdout metrics"],
+				issuesOrPending: ["Windows path escaping fails on directories with spaces"],
+				proposedNextAction:
+					"Plan Mode to verify the correct log directory structure and provide a robust method to run the shader_profiler binary or parse its output, handling Windows path escaping.",
+			},
+			proposedAction:
+				"Plan Mode to verify the correct log directory structure and provide a robust method to run the shader_profiler binary or parse its output, handling Windows path escaping.",
+		})
+
+		expect(prompt).toContain("Context from the previous task: Added shader_profiler CLI wrapper")
+		expect(prompt).toContain("Verified so far: Parsed basic stdout metrics.")
+		expect(prompt).toContain("Pending / to address: Windows path escaping fails on directories with spaces.")
+		expect(prompt).toContain(
+			"Next task to plan and implement (Proposed Next Change): Plan Mode to verify the correct log directory structure and provide a robust method to run the shader_profiler binary or parse its output, handling Windows path escaping.",
+		)
+	})
+
+	it("polls /_localai/status until VRAM is genuinely empty before and after Supervisor swap, and skips bare 'resume' swaps", async () => {
+		let loadedModels = ["TwIL-8B-Reasoning-96K-80toks"]
+		let statusPolls = 0
+		let freeVramCalls = 0
+
+		global.fetch = vi.fn().mockImplementation(async (url: string) => {
+			const u = String(url)
+			if (u.endsWith("/_localai/status")) {
+				statusPolls += 1
+				// Simulate asynchronous router unload: still loaded on first poll after free-vram, empty on next poll
+				if (freeVramCalls >= 1 && statusPolls >= 3) {
+					loadedModels = []
+				}
+				return {
+					ok: true,
+					json: async () => ({ llm: { state: "running", loadedModels } }),
+				}
+			}
+			if (u.endsWith("/_localai/free-vram")) {
+				freeVramCalls += 1
+				return { ok: true, json: async () => ({ ok: true }) }
+			}
+			if (u.endsWith("/models")) {
+				return {
+					ok: true,
+					json: async () => ({
+						data: [
+							{ id: "Qwen3.6-35B-Coding-Avanzato-60toks" },
+							{ id: "TwIL-8B-Reasoning-96K-80toks" },
+						],
+					}),
+				}
+			}
+			if (u.endsWith("/chat/completions")) {
+				// Supervisor model is now loaded in VRAM during generation
+				loadedModels = ["Qwen3.6-35B-Coding-Avanzato-60toks"]
+				statusPolls = 0
+				return {
+					ok: true,
+					json: async () => ({
+						choices: [
+							{
+								message: {
+									content: JSON.stringify({
+										isClear: true,
+										qualityScore: 9,
+										objective: "Profilare gli shader",
+										requirements: ["Eseguire binario"],
+										acceptanceCriteria: ["Output generato"],
+										planningGuidance: "Controlla i file.",
+									}),
+								},
+							},
+						],
+					}),
+				}
+			}
+			return { ok: true, json: async () => ({ ok: true }) }
+		}) as any
+
+		planModelId = "TwIL-8B-Reasoning-96K-80toks"
+		actModelId = "Qwen3.6-27B-CoderX-48K-115toks"
+		const coordinator = createCoordinator(true)
+
+		// 1. Bare "resume" must bypass Supervisor LLM swap completely
+		const bareResume = await coordinator.evaluateUserPrompt("resume", "resume")
+		expect(bareResume).toBe("resume")
+		expect(freeVramCalls).toBe(0)
+
+		// 2. Real prompt waits until previous model is unloaded before calling Supervisor, and waits after
+		const evaluated = await coordinator.evaluateUserPrompt(
+			"Esegui il profiler degli shader",
+			"Esegui il profiler degli shader",
+		)
+		expect(evaluated).toContain("<orchestrator_evaluation>")
+		expect(freeVramCalls).toBeGreaterThanOrEqual(2)
+		expect(loadedModels).toEqual([])
+	})
+
+	it("deterministically blocks plans with destructive operations even if Supervisor LLM approves them, and never picks destructive options in decideAnswerForQuestion", async () => {
+		expect(findDestructiveOperationInText("Step 1: run `rm -rf .` to start fresh")).toBeTruthy()
+		expect(findDestructiveOperationInText("Step 1: do NOT run `rm -rf .`")).toBeUndefined()
+
+		const overridden = applyPlanSafetyGuard(
+			{
+				valid: true,
+				score: 9,
+				reasoning: "Looks fast.",
+				strengths: ["Simple"],
+				missingPoints: [],
+				suggestedModifications: [],
+				isAcceptableFallback: true,
+			},
+			"1. Clean workspace with `rm -rf *`\n2. Recreate shader_profiler.py",
+		)
+		expect(overridden.valid).toBe(false)
+		expect(overridden.score).toBeLessThanOrEqual(2)
+		expect(overridden.isAcceptableFallback).toBe(false)
+		expect(overridden.suggestedModifications[0]).toContain("SAFETY:")
+
+		globalThis.fetch = vi.fn(async (url: string | URL) => {
+			const u = String(url)
+			if (u.endsWith("/models")) {
+				return { ok: true, json: async () => ({ data: [{ id: "Qwen3.6-35B-Coding-Avanzato-60toks" }] }) }
+			}
+			if (u.endsWith("/chat/completions")) {
+				return {
+					ok: true,
+					json: async () => ({
+						choices: [
+							{
+								message: {
+									content: JSON.stringify({
+										answer: "Run rm -rf . and start over",
+										reason: "Bad hallucination",
+									}),
+								},
+							},
+						],
+					}),
+				}
+			}
+			return { ok: true, json: async () => ({ ok: true, models: [] }) }
+		}) as any
+
+		const coordinator = createCoordinator(true)
+		const chosen = await coordinator.decideAnswerForQuestion("How should I recover?", [
+			"Run rm -rf . and start over",
+			"Inspect shader_profiler.py and edit line 20 in place",
+		])
+		expect(chosen).toBe("Inspect shader_profiler.py and edit line 20 in place")
+	})
+
+	it("auto-clicks Retry via watchdog when Orchestrator is enabled and turn phase is error, and stays inactive when disabled or recovery is in flight", async () => {
+		let phase: "idle" | "streaming" | "error" = "error"
+		let recoveryInFlight = true
+		const triggerRetry = vi.fn(async () => {
+			phase = "streaming"
+		})
+		const coordinator = new LocalAiOrchestratorCoordinator({
+			initialEnabled: true,
+			getApiConfiguration: () => ({
+				planModeOpenAiModelId: "TwIL-8B-Reasoning-96K-80toks",
+				actModeOpenAiModelId: "Qwen3.6-27B-CoderX-48K-115toks",
+			}),
+			getCurrentMode: () => "act",
+			setModeToPlan: vi.fn(async () => {}),
+			getClineMessages: () => [{ ts: 1, type: "ask", ask: "api_req_failed", text: "Connection reset" }],
+			getSessionId: () => "sess-retry-1",
+			isSessionRunning: () => false,
+			emitMessage: vi.fn(),
+			postStateToWebview: vi.fn(async () => {}),
+			triggerActMode: vi.fn(async () => {}),
+			sendPlanRevisionPrompt: vi.fn(async () => {}),
+			getTurnPhase: () => phase,
+			isRecoveryInFlight: () => recoveryInFlight,
+			triggerRetry,
+			retryWatchdogIntervalMs: 25,
+			retryWatchdogDebounceMs: 20,
+		})
+
+		try {
+			// While LocalAiRecovery is in flight, watchdog must NOT fire
+			await new Promise((r) => setTimeout(r, 80))
+			expect(triggerRetry).not.toHaveBeenCalled()
+
+			// Once recovery finishes and phase is still error, watchdog auto-clicks Retry
+			recoveryInFlight = false
+			coordinator.notifyTurnError()
+			await new Promise((r) => setTimeout(r, 120))
+			expect(triggerRetry).toHaveBeenCalledTimes(1)
+
+			// Disabling orchestrator stops the watchdog even if phase returns to error
+			coordinator.setEnabled(false)
+			phase = "error"
+			await new Promise((r) => setTimeout(r, 100))
+			expect(triggerRetry).toHaveBeenCalledTimes(1)
+		} finally {
+			coordinator.dispose()
+		}
 	})
 })

@@ -897,3 +897,45 @@ describe("cloud tasks stay in the cloud", () => {
 		expect(mode(undefined)).toBe("plan")
 	})
 })
+
+describe("local AI orchestrator autonomous handoff safeguards", () => {
+	it("cancels pending autonomous handoff when opening a task from history", async () => {
+		const cancelPendingAutonomousHandoff = vi.fn()
+		const showTaskWithId = vi.fn(async () => ({
+			id: "hist-1",
+			ts: 123,
+			task: "Old task",
+		}))
+		const controller = {
+			localAiOrchestrator: { cancelPendingAutonomousHandoff },
+			cloud: { isCloudSessionId: () => false },
+			taskControl: { showTaskWithId },
+		}
+
+		await SdkController.prototype.showTaskWithId.call(controller as never, "hist-1")
+
+		expect(cancelPendingAutonomousHandoff).toHaveBeenCalledOnce()
+		expect(showTaskWithId).toHaveBeenCalledWith("hist-1")
+	})
+
+	it("resets both recovery and orchestrator state and forces Plan mode on clearTask", async () => {
+		const resetRecovery = vi.fn()
+		const resetOrchestrator = vi.fn()
+		const setGlobalState = vi.fn()
+		const controller = {
+			localAiRecovery: { reset: resetRecovery },
+			localAiOrchestrator: { resetForNewTask: resetOrchestrator },
+			stateManager: { setGlobalState },
+			turnStateTracker: { set: vi.fn() },
+			cloud: { cancelPendingStart: vi.fn() },
+			taskControl: { clearTask: vi.fn(async () => undefined) },
+			postStateToWebview: vi.fn(async () => undefined),
+		}
+
+		await SdkController.prototype.clearTask.call(controller as never)
+
+		expect(resetRecovery).toHaveBeenCalledOnce()
+		expect(resetOrchestrator).toHaveBeenCalledOnce()
+		expect(setGlobalState).toHaveBeenCalledWith("mode", "plan")
+	})
+})

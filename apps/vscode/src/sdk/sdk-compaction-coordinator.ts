@@ -30,7 +30,7 @@ import type { Mode } from "@shared/storage/types"
 import type { StateManager } from "@/core/storage/StateManager"
 import { Logger } from "@/shared/services/Logger"
 import { buildCompactionMessage, parseCompactionNoticeMetadata } from "./message-translator"
-import { compactSessionMessages } from "./sdk-compaction"
+import { compactSessionMessages, type OverflowCompactionContext } from "./sdk-compaction"
 import type { SdkMessageCoordinator } from "./sdk-message-coordinator"
 import type { SdkSessionConfigBuilder } from "./sdk-session-config-builder"
 import type { SdkSessionLifecycle } from "./sdk-session-lifecycle"
@@ -69,7 +69,7 @@ export class SdkCompactionCoordinator {
 	 * (alias `/smol`) local command. No-ops with a status message when there is
 	 * nothing to compact or a turn is running.
 	 */
-	async compactTask(): Promise<void> {
+	async compactTask(options?: { overflowContext?: OverflowCompactionContext }): Promise<void> {
 		if (this.compactInFlight) {
 			Logger.warn("[SdkController] compactTask: a compaction is already in progress; ignoring")
 			return
@@ -105,7 +105,7 @@ export class SdkCompactionCoordinator {
 						await this.options.postStateToWebview()
 						return
 					}
-					await this.runCompaction(current.sdkHost, current.sessionId)
+					await this.runCompaction(current.sdkHost, current.sessionId, options?.overflowContext)
 				})
 			} catch (error) {
 				Logger.error("[SdkController] compactTask failed:", error)
@@ -127,7 +127,7 @@ export class SdkCompactionCoordinator {
 
 		this.compactInFlight = true
 		try {
-			await this.compactDisplayedTask(displayedTaskId)
+			await this.compactDisplayedTask(displayedTaskId, options?.overflowContext)
 		} catch (error) {
 			Logger.error("[SdkController] compactTask failed:", error)
 			this.emitInfo(COMPACTION_FAILURE_MESSAGE, displayedTaskId)
@@ -143,7 +143,7 @@ export class SdkCompactionCoordinator {
 	 * session-rebuild mutex so a concurrent follow-up cannot resume the same task
 	 * in parallel; the follow-up waits, then reads the sidecar this persisted.
 	 */
-	private async compactDisplayedTask(taskId: string): Promise<void> {
+	private async compactDisplayedTask(taskId: string, overflowContext?: OverflowCompactionContext): Promise<void> {
 		await this.options.rebuilds.runExclusive(async () => {
 			// Another path may have made this task active while we waited for the
 			// mutex. If so, compact that live session instead of resuming a second.
@@ -158,7 +158,7 @@ export class SdkCompactionCoordinator {
 					await this.options.postStateToWebview()
 					return
 				}
-				await this.runCompaction(active.sdkHost, taskId)
+				await this.runCompaction(active.sdkHost, taskId, overflowContext)
 				return
 			}
 
@@ -185,7 +185,7 @@ export class SdkCompactionCoordinator {
 				// Starting may persist legacy conversion. Once it succeeds, complete
 				// compaction even if navigation changes the displayed/active task. The
 				// isolated host owns this session, while UI emitters fence stale rows.
-				await this.runCompaction(sdkHost, sessionId)
+				await this.runCompaction(sdkHost, sessionId, overflowContext)
 			} finally {
 				try {
 					if (sessionId) {
@@ -198,7 +198,11 @@ export class SdkCompactionCoordinator {
 		})
 	}
 
-	private async runCompaction(sdkHost: SdkSessionHost, sessionId: string): Promise<void> {
+	private async runCompaction(
+		sdkHost: SdkSessionHost,
+		sessionId: string,
+		overflowContext?: OverflowCompactionContext,
+	): Promise<void> {
 		if (!sdkHost.updateSessionCompactionState) {
 			this.emitInfo(COMPACTION_UNSUPPORTED_MESSAGE, sessionId)
 			await this.options.postStateToWebview()
@@ -238,6 +242,7 @@ export class SdkCompactionCoordinator {
 				},
 				sessionId,
 				messages,
+				...(overflowContext ? { overflowContext } : {}),
 				emitStatusNotice: (_message, metadata) => {
 					const parsed = parseCompactionNoticeMetadata(metadata)
 					if (parsed && parsed.status !== "started") {

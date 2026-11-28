@@ -59,6 +59,33 @@ function haveMessagesChanged(
 /** How many of the conversation's most recent assistant text contents
  * survive verbatim inside the dropped-work summaries. */
 const PRESERVED_ASSISTANT_TEXT_COUNT = 3;
+const OVERFLOW_RECOVERY_ASSISTANT_TEXT_COUNT = 1;
+const OVERFLOW_RECOVERY_ASSISTANT_TEXT_MAX_CHARS = 1_200;
+
+function isSyntheticRecoveryPromptMessage(
+	message: MessageWithMetadata,
+): boolean {
+	if (message.role !== "user") {
+		return false;
+	}
+	const text =
+		typeof message.content === "string"
+			? message.content.trim()
+			: message.content
+					.filter((block) => block.type === "text")
+					.map((block) => block.text.trim())
+					.join(" ")
+					.trim();
+	if (!text) {
+		return false;
+	}
+	const lower = text.toLowerCase();
+	return (
+		lower === "compact context and resume task" ||
+		lower.startsWith("compact context and resume task.") ||
+		text.startsWith("[TASK RESUMPTION]")
+	);
+}
 
 function assistantTextContent(
 	message: MessageWithMetadata,
@@ -125,6 +152,10 @@ function userContentBlocks(
 function mergeAdjacentUserTurns(
 	messages: MessageWithMetadata[],
 	originalMessages: MessageWithMetadata[],
+	options?: {
+		preservedAssistantTextCount?: number;
+		maxAssistantTextChars?: number;
+	},
 ): MessageWithMetadata[] {
 	const originalIndexById = new Map<string, number>();
 	originalMessages.forEach((message, index) => {
@@ -137,13 +168,17 @@ function mergeAdjacentUserTurns(
 	): number | undefined =>
 		message.id ? originalIndexById.get(message.id) : undefined;
 
+	const maxPreservedCount =
+		options?.preservedAssistantTextCount ?? PRESERVED_ASSISTANT_TEXT_COUNT;
+	const maxAssistantChars = options?.maxAssistantTextChars;
+
 	// The conversation's most recent assistant text contents survive
 	// verbatim inside the summary block covering the span they were
 	// dropped from.
 	const preservedTextIndices = new Set<number>();
 	for (
 		let scan = originalMessages.length - 1;
-		scan >= 0 && preservedTextIndices.size < PRESERVED_ASSISTANT_TEXT_COUNT;
+		scan >= 0 && preservedTextIndices.size < maxPreservedCount;
 		scan -= 1
 	) {
 		if (assistantTextContent(originalMessages[scan])) {
@@ -158,7 +193,11 @@ function mergeAdjacentUserTurns(
 			}
 			const text = assistantTextContent(originalMessages[position]);
 			if (text) {
-				responses.push(text);
+				responses.push(
+					maxAssistantChars !== undefined && text.length > maxAssistantChars
+						? `${text.slice(0, maxAssistantChars)}\n...[truncated ${text.length - maxAssistantChars} chars]`
+						: text,
+				);
 			}
 		}
 		return responses;
@@ -469,12 +508,22 @@ export function runBasicCompaction(options: {
 		),
 	);
 
-	const typedIndices: number[] = [];
+	const allTypedIndices: number[] = [];
 	for (let index = 0; index < originalMessages.length; index += 1) {
 		if (isTurnStartMessage(originalMessages[index])) {
-			typedIndices.push(index);
+			allTypedIndices.push(index);
 		}
 	}
+	// Drop repeated synthetic recovery/resumption prompts when real user
+	// prompts exist so automated recovery loops never accumulate verbatim
+	// copies across repeated compactions.
+	const nonSyntheticTypedIndices = allTypedIndices.filter(
+		(index) => !isSyntheticRecoveryPromptMessage(originalMessages[index]),
+	);
+	const typedIndices =
+		nonSyntheticTypedIndices.length > 0
+			? nonSyntheticTypedIndices
+			: allTypedIndices.slice(0, 1);
 	const sanitizedTypedByIndex = new Map<number, MessageWithMetadata>();
 	for (const index of typedIndices) {
 		const sanitized = sanitizeTypedUserMessage(originalMessages[index]);
@@ -607,12 +656,16 @@ export function runBasicCompaction(options: {
 	// deliberately kept: typed prompts and frozen output of earlier
 	// compactions must not be trimmed to chase a target that is already
 	// below their size (e.g. a repeated manual compaction halving its
-	// target each run). The trigger stays a hard ceiling — content that
-	// cannot fit the window at all is still trimmed best-effort.
-	const projectionTargetTokens = Math.min(
-		Math.max(totalTargetTokens, totalTokens),
-		Math.max(1, options.context.budget.messages.triggerTokens),
-	);
+	// target each run). In overflow_recovery mode, however, the provider
+	// already rejected the request for exceeding its real context limit, so
+	// we enforce totalTargetTokens strictly to guarantee shrinkage.
+	const isOverflowRecovery = options.context.mode === "overflow_recovery";
+	const projectionTargetTokens = isOverflowRecovery
+		? totalTargetTokens
+		: Math.min(
+				Math.max(totalTargetTokens, totalTokens),
+				Math.max(1, options.context.budget.messages.triggerTokens),
+			);
 	const budgeted = buildBudgetProjection({
 		messages: keptMessages,
 		targetTokens: projectionTargetTokens,
@@ -630,6 +683,12 @@ export function runBasicCompaction(options: {
 	const mergedMessages = mergeAdjacentUserTurns(
 		budgeted.messages,
 		originalMessages,
+		isOverflowRecovery
+			? {
+					preservedAssistantTextCount: OVERFLOW_RECOVERY_ASSISTANT_TEXT_COUNT,
+					maxAssistantTextChars: OVERFLOW_RECOVERY_ASSISTANT_TEXT_MAX_CHARS,
+				}
+			: undefined,
 	);
 
 	if (!haveMessagesChanged(originalMessages, mergedMessages)) {

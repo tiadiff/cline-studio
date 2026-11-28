@@ -1,6 +1,6 @@
 import type { ClineMessage } from "@shared/ExtensionMessage"
 import type React from "react"
-import { useCallback, useEffect, useMemo, useRef } from "react"
+import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { Virtuoso } from "react-virtuoso"
 import ChatRow from "@/components/chat/ChatRow"
 import { StickyUserMessage } from "@/components/chat/task-header/StickyUserMessage"
@@ -9,7 +9,9 @@ import { cn } from "@/lib/utils"
 import { useThinkingLoaderRow } from "../../hooks/useThinkingLoaderRow"
 import type { ChatState, MessageHandlers, ScrollBehavior } from "../../types/chatTypes"
 import { isPendingResponseUnconfirmed } from "../../utils/pendingResponse"
+import { extractTimelineEvents, type TimelineEvent } from "../../utils/timelineEvents"
 import { createMessageRenderer } from "../messages/MessageRenderer"
+import { ConversationTimeline } from "./ConversationTimeline"
 
 // Sentinel ts for the synthetic "Thinking..." placeholder row. Not a real message; ignored when
 // deriving scroll triggers from the tail of the rendered list.
@@ -79,6 +81,29 @@ export const MessagesArea: React.FC<MessagesAreaProps> = ({
 	}, [scrollToMessage, scrolledPastUserMessageIndex])
 
 	const { expandedRows, inputValue, setActiveQuote } = chatState
+
+	// Timeline of important events (model change, plan/act switch, supervisor verdicts, ...).
+	const [topIndex, setTopIndex] = useState(0)
+	const timelineEvents = useMemo(() => extractTimelineEvents(groupedMessages), [groupedMessages])
+	const handleTimelineJump = useCallback(
+		(event: TimelineEvent) => {
+			disableAutoScrollRef.current = true
+			virtuosoRef.current?.scrollToIndex({
+				index: event.groupIndex,
+				align: "start",
+				behavior: "smooth",
+				offset: scrolledPastUserMessage ? -32 : 0,
+			})
+		},
+		[disableAutoScrollRef, virtuosoRef, scrolledPastUserMessage],
+	)
+	const handleVisibleRangeChanged = useCallback(
+		(range: Parameters<typeof handleRangeChanged>[0]) => {
+			handleRangeChanged(range)
+			setTopIndex(range.startIndex)
+		},
+		[handleRangeChanged],
+	)
 	const lastVisibleRow = useMemo(() => groupedMessages.at(-1), [groupedMessages])
 	const lastVisibleMessage = useMemo(() => {
 		const lastRow = lastVisibleRow
@@ -260,13 +285,19 @@ export const MessagesArea: React.FC<MessagesAreaProps> = ({
 					initialTopMostItemIndex={displayedGroupedMessages.length - 1} // messages is the raw format returned by extension, modifiedMessages is the manipulated structure that combines certain messages of related type, and visibleMessages is the filtered structure that removes messages that should not be rendered
 					itemContent={itemContent}
 					key={task.ts}
-					rangeChanged={handleRangeChanged}
+					rangeChanged={handleVisibleRangeChanged}
 					ref={virtuosoRef} // anything lower causes issues with followOutput
 					style={{
 						scrollbarWidth: "none", // Firefox
 						msOverflowStyle: "none", // IE/Edge
 						overflowAnchor: "none", // prevent scroll jump when content expands
 					}}
+				/>
+				<ConversationTimeline
+					events={timelineEvents}
+					onJump={handleTimelineJump}
+					topIndex={topIndex}
+					totalRows={groupedMessages.length}
 				/>
 			</div>
 		</div>

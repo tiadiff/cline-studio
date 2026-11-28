@@ -97,6 +97,7 @@ import { SdkSessionConfigChangeCoordinator } from "./sdk-session-config-change-c
 import { SdkSessionEventCoordinator } from "./sdk-session-event-coordinator"
 import { LocalAiRecoveryCoordinator } from "./local-ai-recovery-coordinator"
 import { LocalAiOrchestratorCoordinator, type OrchestratorStateSnapshot } from "./local-ai-orchestrator-coordinator"
+import type { OverflowCompactionContext } from "./sdk-compaction"
 import { PromptTranslatorService } from "./prompt-translator"
 import { SdkSessionHistoryLoader } from "./sdk-session-history-loader"
 import { SdkSessionLifecycle } from "./sdk-session-lifecycle"
@@ -409,6 +410,10 @@ export class Controller {
 			// Share the single id/seq/epoch authority so interaction-minted ids (tool-approval
 			// asks, ask_question, user_feedback) never collide with translator-minted ids.
 			getMinter: () => this.messageTranslatorState.getMinter(),
+			autoAnswerQuestion: async (question, options) =>
+				this.localAiOrchestrator?.isEnabled()
+					? await this.localAiOrchestrator.decideAnswerForQuestion(question, options)
+					: undefined,
 			setTurnPhase: (phase, anchorTs) => this.turnStateTracker.set(phase, anchorTs),
 			// Open the diff editor preview before the approval buttons render.
 			onToolApprovalAsk: (request) => this.diffEdits.openForApproval(request.toolCallId, request.toolName, request.input),
@@ -530,7 +535,8 @@ export class Controller {
 						],
 						{ type: "status", payload: { sessionId, status: "error" } },
 					)
-					void this.localAiRecovery.handleTurnError()
+					this.localAiOrchestrator?.notifyTurnError()
+					void this.localAiRecovery.handleTurnError(undefined, errorMessage)
 				}
 				this.postStateToWebview().catch(() => {})
 			},
@@ -568,7 +574,7 @@ export class Controller {
 			postStateToWebview: () => this.postStateToWebview(),
 			getTurnPhase: () => this.turnStateTracker.currentPhase,
 			setTurnPhase: (phase, anchorTs) => this.turnStateTracker.set(phase, anchorTs),
-			resolveContextMentions: (text) => this.resolveContextMentions(text),
+			resolveContextMentions: (text, options) => this.resolveContextMentions(text, options),
 			rebuilds: this.sessionRebuilds,
 			onAutoContinueStarting: () => {
 				this.turnStateTracker.set("streaming")
@@ -628,13 +634,14 @@ export class Controller {
 			getWorkspaceRoot: () => this.getWorkspaceRoot(),
 			loadInitialMessages: (sessionHost, taskId) => this.sessionHistory.loadInitialMessages(sessionHost, taskId),
 			buildStartSessionInput,
-			resolveContextMentions: (text) => this.resolveContextMentions(text),
+			resolveContextMentions: (text, options) => this.resolveContextMentions(text, options),
 			isClineManagedProviderActive: () => this.isClineManagedProviderActive(),
 			emitClineAuthError: () => this.emitClineAuthErrorWithTelemetry(),
 			resetMessageTranslator: () => this.resetMessageTranslatorAndFence(),
 			postStateToWebview: () => this.postStateToWebview(),
 			onResumeFailed: () => {
 				this.turnStateTracker.set("error")
+				this.localAiOrchestrator?.notifyTurnError()
 				void this.localAiRecovery.handleTurnError()
 			},
 			onFollowUpAbandoned: () => {
@@ -678,6 +685,7 @@ export class Controller {
 			createHistoryItemFromSession,
 			clearTask: async () => {
 				this.pendingStartRetry = undefined
+				this.localAiRecovery?.reset()
 				this.localAiOrchestrator?.resetForNewTask()
 				if (this.localAiOrchestrator?.isEnabled()) {
 					this.stateManager.setGlobalState("mode", "plan")
@@ -692,7 +700,7 @@ export class Controller {
 			getWorkspaceRoot: () => this.getWorkspaceRoot(),
 			createTempSessionHost: () => this.createRemoteConfigAwareSessionHost(),
 			loadInitialMessages: (reader, taskId) => this.sessionHistory.loadInitialMessages(reader, taskId),
-			resolveContextMentions: (text) => this.resolveContextMentions(text),
+			resolveContextMentions: (text, options) => this.resolveContextMentions(text, options),
 			isClineManagedProviderActive: () => this.isClineManagedProviderActive(),
 			emitClineAuthError: (task) => this.emitClineAuthErrorWithTelemetry(task),
 			captureProviderApiError: (event) => this.captureProviderFailure(event),
@@ -745,7 +753,7 @@ export class Controller {
 				await sendChatButtonClickedEvent()
 			},
 			invalidateHistoryCache: () => this.taskHistory.invalidateCache(),
-			resolveContextMentions: (text) => this.resolveContextMentions(text),
+			resolveContextMentions: (text, options) => this.resolveContextMentions(text, options),
 			telemetry: this.sdkTelemetry.telemetry,
 			pendingStartsDir: path.join(resolveDataDirFromEnv(), "cloud-pending-starts"),
 			getAccountScope,
@@ -776,12 +784,19 @@ export class Controller {
 			postStateToWebview: () => this.postStateToWebview(),
 		})
 		this.localAiRecovery = new LocalAiRecoveryCoordinator({
-			compactTask: () => this.compactTask(),
+			compactTask: (options) => this.compactTask(options),
 			sendAskResponse: async (prompt) => {
 				if (this.task) {
 					await this.task.handleWebviewAskResponse("messageResponse", prompt)
 				} else {
 					await this.askResponse(prompt)
+				}
+			},
+			sendRetry: async () => {
+				if (this.task) {
+					await this.task.handleWebviewAskResponse("yesButtonClicked")
+				} else {
+					await this.askResponse()
 				}
 			},
 			isSessionRunning: () => !!this.sessions.getActiveSession()?.isRunning,
@@ -805,6 +820,18 @@ export class Controller {
 			getClineMessages: () => this.task?.messageStateHandler.getClineMessages() ?? [],
 			getSessionId: () => this.sessions.getActiveSession()?.sessionId ?? this.task?.taskId ?? "",
 			isSessionRunning: () => !!this.sessions.getActiveSession()?.isRunning,
+			getTurnPhase: () => this.turnStateTracker.currentPhase,
+			isRecoveryInFlight: () => this.localAiRecovery?.isRecoveryInFlight() ?? false,
+			triggerRetry: async () => {
+				if (this.isDisposed || !this.localAiOrchestrator?.isEnabled()) {
+					return
+				}
+				if (this.task) {
+					await this.task.handleWebviewAskResponse("yesButtonClicked")
+				} else {
+					await this.askResponse()
+				}
+			},
 			getWorkspaceRoot: () => this.getWorkspaceRoot(),
 			emitMessage: (msg) => {
 				this.messages.appendAndEmit([msg], {
@@ -826,6 +853,13 @@ export class Controller {
 					await this.askResponse(prompt)
 				}
 			},
+			startNextAutonomousTask: async (prompt) => {
+				if (this.isDisposed || !this.localAiOrchestrator?.isEnabled()) {
+					return
+				}
+				this.stateManager.setGlobalState("mode", "plan")
+				await this.initTask(prompt)
+			},
 			onStateChanged: () => {
 				void this.postStateToWebview().catch(() => {})
 			},
@@ -846,10 +880,12 @@ export class Controller {
 			getTurnPhase: () => this.turnStateTracker.currentPhase,
 			captureProviderApiError: (event) => this.captureProviderFailure(event),
 			beginProviderFailureTelemetryTurn: () => this.beginProviderFailureTelemetryTurn(),
-			onTurnErrorDetected: () => {
-				void this.localAiRecovery.handleTurnError()
+			onTurnErrorDetected: (errorMessage) => {
+				this.localAiOrchestrator?.notifyTurnError()
+				void this.localAiRecovery.handleTurnError(undefined, errorMessage)
 			},
 			onTurnCompleted: () => {
+				this.localAiRecovery?.notifyTurnSucceeded()
 				void this.localAiOrchestrator.handleTurnCompleted()
 			},
 		})
@@ -914,7 +950,25 @@ export class Controller {
 		}
 	}
 
-	handleApiConfigurationChanged(previous: ApiConfiguration, next: ApiConfiguration): void {
+			handleApiConfigurationChanged(previous: ApiConfiguration, next: ApiConfiguration): void {
+		const prevPlan = previous.planModeOpenAiModelId || previous.planModeOllamaModelId || previous.planModeLmStudioModelId || previous.planModeApiModelId
+		const nextPlan = next.planModeOpenAiModelId || next.planModeOllamaModelId || next.planModeLmStudioModelId || next.planModeApiModelId
+		const prevAct = previous.actModeOpenAiModelId || previous.actModeOllamaModelId || previous.actModeLmStudioModelId || previous.actModeApiModelId
+		const nextAct = next.actModeOpenAiModelId || next.actModeOllamaModelId || next.actModeLmStudioModelId || next.actModeApiModelId
+		if (prevPlan !== nextPlan || prevAct !== nextAct) {
+			const mode = this.getDisplayedTaskMode()
+			const activeModel = mode === "plan" ? nextPlan : nextAct
+			if (activeModel) {
+				this.sessions
+					?.updateActiveSessionModel(activeModel)
+					.catch((err) => Logger.error("[SdkController] Failed to sync active session model on config change:", err))
+			}
+			// If the user switched models while idle on a local endpoint, proactively flush the previous model from VRAM
+			// so the next Plan/Orchestrator turn starts cleanly without waiting on a stale router slot.
+			if (!this.sessions.getActiveSession()?.isRunning && this.localAiOrchestrator?.getStateSnapshot().status === "idle") {
+				void this.localAiOrchestrator?.notifyIdleModelSelectionChanged(activeModel)
+			}
+		}
 		this.providerChanges.handleApiConfigurationChanged(previous, next)
 	}
 
@@ -1117,6 +1171,7 @@ export class Controller {
 	}
 
 	async dispose(): Promise<void> {
+		this.localAiOrchestrator?.dispose()
 		this.providerConfigStoreSubscription.dispose()
 		// Clear the remote config timer to prevent stale fetches
 		if (this.remoteConfigTimer) {
@@ -1125,6 +1180,8 @@ export class Controller {
 		}
 		await this.setRemoteConfigCoreIntegration(undefined)
 		this.isDisposed = true
+		this.localAiOrchestrator?.cancelPendingAutonomousHandoff(true)
+		this.localAiOrchestrator?.abortActiveEvaluation()
 		// Tear down the debounced state-post machinery before downstream resources
 		// are disposed below — see StatePostDebouncer.dispose().
 		await this.statePostDebouncer.dispose()
@@ -1284,7 +1341,7 @@ export class Controller {
 	 * and does not understand the webview's `@/path` format or special
 	 * mentions, so the LLM would otherwise never see the referenced content.
 	 */
-	private async resolveContextMentions(text: string): Promise<string> {
+	private async resolveContextMentions(text: string, options?: { skipOrchestrator?: boolean }): Promise<string> {
 		const withCommands = await this.resolveSlashCommands(text)
 		let resolved = withCommands
 
@@ -1303,7 +1360,7 @@ export class Controller {
 			}
 		}
 
-		if (this.localAiOrchestrator?.isEnabled() && this.getDisplayedTaskMode() === "plan") {
+		if (!options?.skipOrchestrator && this.localAiOrchestrator?.isEnabled() && this.getDisplayedTaskMode() === "plan") {
 			resolved = await this.localAiOrchestrator.evaluateUserPrompt(text, resolved)
 		}
 		return resolved
@@ -1753,15 +1810,16 @@ export class Controller {
 	 * and persists the compaction sidecar so the model's working context is
 	 * reduced on the next turn and later resumes.
 	 */
-	async compactTask(): Promise<void> {
-		await this.compaction.compactTask()
+	async compactTask(options?: { overflowContext?: OverflowCompactionContext }): Promise<void> {
+		await this.compaction.compactTask(options)
 	}
 
 	async clearTask(): Promise<void> {
 		this.pendingStartRetry = undefined
+		this.localAiRecovery?.reset()
 		this.localAiOrchestrator?.resetForNewTask()
 		// Reset mode to "plan" by default for every new task/conversation
-		this.stateManager.setGlobalState("mode", "plan")
+		this.stateManager?.setGlobalState("mode", "plan")
 		// No active task — UI returns to idle (input enabled, no buttons/thinking).
 		this.turnStateTracker.set("idle")
 		// A cloud task still provisioning has no SDK session for taskControl to end;
@@ -2350,6 +2408,7 @@ export class Controller {
 	 * replace it.
 	 */
 	async showTaskWithId(taskId: string): Promise<TaskResponse> {
+		this.localAiOrchestrator?.cancelPendingAutonomousHandoff()
 		const historyItem = this.cloud.isCloudSessionId(taskId)
 			? await this.cloud.openCloudTask(taskId)
 			: await this.taskControl.showTaskWithId(taskId)

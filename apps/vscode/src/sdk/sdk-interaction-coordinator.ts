@@ -70,6 +70,12 @@ export interface SdkInteractionCoordinatorOptions {
 	 */
 	getCwd?: () => string | undefined
 	onMistakeLimitReached?: (context: ConsecutiveMistakeLimitContext) => void
+	/**
+	 * When provided and it resolves to a string, the question is answered autonomously
+	 * (e.g. by the Orchestrator) instead of prompting the user. Resolve undefined to fall
+	 * back to the normal user prompt.
+	 */
+	autoAnswerQuestion?: (question: string, options: string[]) => Promise<string | undefined>
 }
 
 export class SdkInteractionCoordinator {
@@ -182,6 +188,17 @@ export class SdkInteractionCoordinator {
 	}
 
 	async handleAskQuestion(question: string, options: string[], _context: unknown): Promise<AskQuestionAnswer> {
+		if (this.options.autoAnswerQuestion) {
+			try {
+				const autoAnswer = await this.options.autoAnswerQuestion(question, options ?? [])
+				if (typeof autoAnswer === "string" && autoAnswer.trim()) {
+					Logger.log(`[SdkController] Auto-answered ask_question: "${autoAnswer.substring(0, 80)}"`)
+					return autoAnswer
+				}
+			} catch (error) {
+				Logger.warn(`[SdkController] autoAnswerQuestion failed; falling back to user prompt: ${error}`)
+			}
+		}
 		const askData: ClineAskQuestion = {
 			question,
 			options: options?.length ? options : undefined,

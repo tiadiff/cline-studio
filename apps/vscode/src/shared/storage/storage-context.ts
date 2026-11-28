@@ -1,6 +1,6 @@
 import fsSync from "node:fs"
-import os from "node:os"
 import path from "node:path"
+import { resolveClineDataDir } from "@cline/shared/storage"
 import { ClineFileStorage } from "./ClineFileStorage"
 import { ClineMemento } from "./ClineStorage"
 
@@ -91,12 +91,7 @@ function hashString(str: string): string {
  * show (ENG-2332).
  */
 export function resolveDataDirFromEnv(): string {
-	const envDataDir = process.env.CLINE_DATA_DIR?.trim()
-	if (envDataDir) {
-		return envDataDir
-	}
-	const clineDir = process.env.CLINE_DIR?.trim() || path.join(os.homedir(), ".cline")
-	return path.join(clineDir, SETTINGS_SUBFOLDER)
+	return resolveClineDataDir()
 }
 
 /**

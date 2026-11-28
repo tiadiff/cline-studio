@@ -159,6 +159,10 @@ export function checkRepeatedToolCall(
 			c.toolName === toolName &&
 			(c.signature === signature || c.normalizedSignature === normSig),
 	).length;
+	const sameToolInWindow =
+		toolName === "run_commands"
+			? state.recentCalls.filter((c) => c.toolName === "run_commands").length
+			: 0;
 	const effectiveCount = Math.max(
 		state.consecutiveIdenticalCount,
 		windowMatches,
@@ -168,8 +172,11 @@ export function checkRepeatedToolCall(
 		softWarning:
 			state.consecutiveIdenticalCount === config.softThreshold ||
 			(effectiveCount === config.softThreshold &&
-				state.consecutiveIdenticalCount < config.softThreshold),
-		hardEscalation: effectiveCount >= config.hardThreshold,
+				state.consecutiveIdenticalCount < config.softThreshold) ||
+			sameToolInWindow === RECENT_CALL_WINDOW - 2,
+		hardEscalation:
+			effectiveCount >= config.hardThreshold ||
+			sameToolInWindow >= RECENT_CALL_WINDOW,
 		effectiveCount,
 	};
 }

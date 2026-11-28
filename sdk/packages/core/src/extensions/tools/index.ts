@@ -11,6 +11,11 @@ export {
 	PLAN_MODE_COMMAND_GUARD_EXTENSION_NAME,
 	type PlanModeCommandGuardOptions,
 } from "./command-guard-extension";
+export {
+	createDestructiveCommandGuardExtension,
+	DESTRUCTIVE_COMMAND_GUARD_EXTENSION_NAME,
+	findDestructiveCommand,
+} from "./destructive-command-guard";
 // Constants
 export { ALL_DEFAULT_TOOL_NAMES, DefaultToolNames } from "./constants";
 // AgentTool Definitions

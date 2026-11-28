@@ -38,7 +38,7 @@ export interface SdkFollowupCoordinatorOptions {
 	getWorkspaceRoot: () => Promise<string>
 	loadInitialMessages: (sessionHost: SdkSessionHost, taskId: string) => Promise<unknown[] | undefined>
 	buildStartSessionInput: (config: SessionConfig, input: { cwd: string; mode: Mode }) => StartInput
-	resolveContextMentions: (text: string) => Promise<string>
+	resolveContextMentions: (text: string, options?: { skipOrchestrator?: boolean }) => Promise<string>
 	isClineManagedProviderActive: () => boolean
 	emitClineAuthError: () => void
 	resetMessageTranslator: () => void
@@ -140,8 +140,10 @@ export class SdkFollowupCoordinator {
 		// briefly stale. Keep passive rebuilds behind the active turn while mention
 		// resolution runs. Core owns the queue: it shows the prompt in the webview
 		// at once, and a later session rebuild carries the queue over.
+		// Never run synchronous Orchestrator LLM evaluation/VRAM unload while an active turn is already running in VRAM:
+		// unloading the running Plan/Act model mid-turn kills its live llama-server child process and causes an infinite hang.
 		this.options.sessions.setRunning(true)
-		const resolvedPrompt = prompt ? await this.options.resolveContextMentions(prompt) : ""
+		const resolvedPrompt = prompt ? await this.options.resolveContextMentions(prompt, { skipOrchestrator: true }) : ""
 		if (displayedTaskId && this.options.getTask()?.taskId !== displayedTaskId) {
 			await this.abandonFollowUp(`Task changed while resolving a follow-up for ${displayedTaskId}; cancelling follow-up`)
 			return

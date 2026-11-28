@@ -132,8 +132,29 @@ export function setHomeDirIfUnset(dir: string) {
 	HOME_DIR = trimmed;
 }
 
+const PROCESS_DEFAULT_CLINE_DIR_SYMBOL = Symbol.for(
+	"tiadiff.cline-studio.defaultClineDir",
+);
+
 let CLINE_DIR: string | undefined;
 let CLINE_DIR_SET_EXPLICITLY = false;
+
+/**
+ * Sets a process-scoped default Cline home directory shared across all
+ * bundled `@cline/shared` entrypoints (e.g. `~/.cline-studio` for the
+ * `tiadiff.cline-studio` extension) without mutating `process.env.CLINE_DIR`,
+ * so another Cline extension running in the same host process keeps using
+ * `~/.cline` independently.
+ */
+export function setDefaultClineDir(dir: string): void {
+	const trimmed = dir.trim();
+	if (!trimmed) {
+		return;
+	}
+	(globalThis as Record<symbol, string | undefined>)[
+		PROCESS_DEFAULT_CLINE_DIR_SYMBOL
+	] = trimmed;
+}
 
 export function setClineDir(dir: string): void {
 	const trimmed = dir.trim();
@@ -162,6 +183,12 @@ export function resolveClineDir(): string {
 	const envDir = process.env.CLINE_DIR?.trim();
 	if (envDir) {
 		return envDir;
+	}
+	const processDefaultDir = (
+		globalThis as Record<symbol, string | undefined>
+	)[PROCESS_DEFAULT_CLINE_DIR_SYMBOL];
+	if (processDefaultDir) {
+		return processDefaultDir;
 	}
 	return join(HOME_DIR, ".cline");
 }

@@ -3,6 +3,7 @@ import { createHash } from "node:crypto"
 import { existsSync } from "node:fs"
 import { homedir, platform } from "node:os"
 import { isAbsolute, join, relative, resolve } from "node:path"
+import { resolveClineDir } from "@cline/shared/storage"
 import {
 	disablePluginMcpServersInSettings,
 	discoverPluginModulePaths,
@@ -186,7 +187,7 @@ function hashSource(source: string): string {
 }
 
 function resolveClineHome(): string {
-	return process.env.CLINE_DIR?.trim() || join(homedir(), ".cline")
+	return resolveClineDir()
 }
 
 function sanitizeSegment(value: string): string {

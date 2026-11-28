@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/icons/icon.png" width="80" alt="Cline" />
+  <img src="assets/icons/icon.png" width="80" alt="Cline Studio" />
 </p>
 
 <h1 align="center">Cline Studio (Fork)</h1>
@@ -7,7 +7,7 @@
 <p align="center">
 
 
-Minimal monochrome dark grayscale edition of Cline with full-window Editor Panel support, inline model and context controls, per-message tok/s telemetry, and Studio workspace layout integration.
+Minimal monochrome dark grayscale edition of Cline tailored for local AI workflows, with full-window Editor Panel support, inline model and context controls, per-message tok/s telemetry, local AI orchestration/recovery, and conflict-free side-by-side compatibility with the official Cline extension.
 <br>
 
 <img width="540" height="420" alt="image" src="https://github.com/user-attachments/assets/d3880e56-e492-4472-8694-ba7f00f1785b" />
@@ -18,7 +18,9 @@ Minimal monochrome dark grayscale edition of Cline with full-window Editor Panel
 
 ### Key Enhancements in This Fork
 
-- **Full-Window WebviewPanel Mode**: Native `cline.openFullScreen` and `cline.applyStudioLayout` commands supporting side-by-side Explorer + 1-File Editor + locked Cline panel, or Cline-only focus mode.
+- **Side-by-Side Compatibility with Official Cline**: Runs seamlessly alongside `saoudrizwan.claude-dev` in the same VS Code window with zero conflicts — uses isolated on-disk storage (`~/.cline-studio`), namespaced commands (`cline-studio.*`), dedicated URI schemes (`cline-studio-diff`, `cline-studio-edit-preview`), separate comment controller (`cline-studio-ai-review`), dedicated output channel (`Cline Studio`), non-overlapping shortcuts (`Ctrl+Alt+'`), and a distinct local-AI microchip icon (`>_`). Ideal for keeping local AI models in Cline Studio while using official Cline for cloud API keys (such as Gemini).
+- **Full-Window WebviewPanel Mode**: Native `cline-studio.openFullScreen` and `cline-studio.applyStudioLayout` commands supporting side-by-side Explorer + 1-File Editor + locked Cline Studio panel, or Solo Cline focus mode via `cline-studio.showExplorerAndEditor` and `cline-studio.autoLaunchFullScreen`.
+- **Local AI Orchestration, Recovery & Safety**: Multi-model local AI orchestrator coordinator, automatic error/loop recovery coordinator, prompt translation & progress polling, destructive command guard, enhanced context compaction, and unified conversation timeline view.
 - **Monochrome Office Minimal Dark UI**: Grayscale dark palette (`#0e0f10` / `#151618` / `#1a1c1f`), offline-bundled `Inter Variable` + `Geist Mono Variable` fonts, centered `820px` editorial reading column, unified floating composer card, and top Studio navigation bar.
 - **Inline Composer Controls**: Live model selector (supporting OpenAI-compatible, Ollama, LM Studio, and SDK catalogs) and live context window selector (`4k` to `1M`) directly below the prompt input.
 - **Per-Message Generation Telemetry**: Real-time `tok/s`, input/output tokens, total latency, TTFT, cache hit ratio, context window utilization %, cost, and model name shown beneath every assistant message.

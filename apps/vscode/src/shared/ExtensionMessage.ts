@@ -48,6 +48,7 @@ export interface OrchestratorUiState {
 	revisionCount: number
 	maxRevisions: number
 	lastEvaluation?: OrchestratorLastEvaluation
+	autonomousChainStep?: number
 }
 
 export interface ExtensionMessage {

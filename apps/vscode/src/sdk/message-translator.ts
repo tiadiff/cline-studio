@@ -2312,7 +2312,11 @@ function formatReconstructedOrchestratorPromptCard(rawEvaluation: string): strin
 	let inRequirements = false
 
 	for (const line of lines) {
-		if (line.startsWith("PLAN MODE & ANTI-LOOP RULES:") || line.startsWith("IMPORTANT: If the user asked a concise question")) {
+		if (
+			line.startsWith("PLAN MODE & ANTI-LOOP RULES:") ||
+			line.startsWith("CRITICAL SAFETY RULES:") ||
+			line.startsWith("IMPORTANT: If the user asked a concise question")
+		) {
 			inRequirements = false
 			continue
 		}

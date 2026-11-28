@@ -86,6 +86,15 @@ describe("classifyProviderError", () => {
 			expect(classifyProviderError(error)).toBe("context_window_exceeded");
 		});
 
+		it("classifies llama.cpp exceeds-available-context-size rejections", () => {
+			expect(
+				classifyProviderError({
+					statusCode: 400,
+					message: "request (55872 tokens) exceeds the available context size (49152 tokens), try increasing it",
+				}),
+			).toBe("context_window_exceeded");
+		});
+
 		it("classifies Cerebras reduce-the-length rejections", () => {
 			expect(
 				classifyProviderError({

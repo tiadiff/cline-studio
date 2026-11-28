@@ -1,6 +1,6 @@
 import { existsSync, readFileSync } from "node:fs"
-import os from "node:os"
 import path from "node:path"
+import { resolveClineDataDir } from "@cline/shared/storage"
 import { getDocumentsPath } from "@/core/storage/documents-path"
 import type * as vscode from "vscode"
 import { updateMcpSettingsFile } from "@/services/mcp/settingsLock"
@@ -251,17 +251,12 @@ export async function getLegacyMcpSettingsSources(vscodeContext: vscode.Extensio
 	return sources
 }
 
-export function getSharedMcpSettingsPath(storage: StorageContext): string {
+export function getSharedMcpSettingsPath(_storage: StorageContext): string {
 	const explicitPath = process.env.CLINE_MCP_SETTINGS_PATH?.trim()
 	if (explicitPath) {
 		return explicitPath
 	}
-	const explicitDataDir = process.env.CLINE_DATA_DIR?.trim()
-	if (explicitDataDir) {
-		return path.join(explicitDataDir, "settings", MCP_SETTINGS_FILE_NAME)
-	}
-	const clineDir = process.env.CLINE_DIR?.trim() || path.join(os.homedir(), ".cline")
-	return path.join(clineDir, "data", "settings", MCP_SETTINGS_FILE_NAME)
+	return path.join(resolveClineDataDir(), "settings", MCP_SETTINGS_FILE_NAME)
 }
 
 function readMigrationState(storage: StorageContext): JsonRecord {

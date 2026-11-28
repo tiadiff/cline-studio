@@ -2,7 +2,9 @@
 // Import the module and reference it with the alias vscode in your code below
 
 import assert from "node:assert"
+import os from "node:os"
 import { disableCurrentDirectoryExecutableSearch } from "@cline/shared"
+import { setDefaultClineDir } from "@cline/shared/storage"
 import * as vscode from "vscode"
 import { Logger } from "@/shared/services/Logger"
 import { sendAccountButtonClickedEvent } from "./core/controller/ui/subscribeToAccountButtonClicked"
@@ -62,11 +64,40 @@ export async function reportRolloutActivation(input: RolloutBundleActivation): P
 	await telemetryService.captureRolloutBundleActivated(input)
 }
 
+function getStudioBooleanSetting(key: "autoLaunchFullScreen" | "showExplorerAndEditor", defaultValue: boolean): boolean {
+	const studioConfig = vscode.workspace.getConfiguration("cline-studio")
+	const studioInspected = studioConfig.inspect<boolean>(key)
+	if (
+		studioInspected?.workspaceFolderValue !== undefined ||
+		studioInspected?.workspaceValue !== undefined ||
+		studioInspected?.globalValue !== undefined
+	) {
+		return studioConfig.get<boolean>(key, defaultValue)
+	}
+	const legacyConfig = vscode.workspace.getConfiguration("cline")
+	const legacyInspected = legacyConfig.inspect<boolean>(key)
+	if (
+		legacyInspected?.workspaceFolderValue !== undefined ||
+		legacyInspected?.workspaceValue !== undefined ||
+		legacyInspected?.globalValue !== undefined
+	) {
+		return legacyConfig.get<boolean>(key, defaultValue)
+	}
+	return defaultValue
+}
+
 // This method is called when the VS Code extension is activated.
 // NOTE: This is VS Code specific - services that should be registered
 // for all-platform should be registered in common.ts.
 export async function activate(context: vscode.ExtensionContext) {
 	const activationStartTime = performance.now()
+
+	// Isolate Cline Studio's on-disk storage (~/.cline-studio) from the official
+	// Cline extension (~/.cline) so both extensions can run side-by-side in the
+	// same VS Code host with independent API keys, providers, sessions, and DBs.
+	if (ExtensionRegistryInfo.name === "cline-studio") {
+		setDefaultClineDir(path.join(os.homedir(), ".cline-studio"))
+	}
 
 	// Before anything spawns with the workspace as cwd (rg, git, hooks, MCP).
 	disableCurrentDirectoryExecutableSearch()
@@ -149,8 +180,8 @@ export async function activate(context: vscode.ExtensionContext) {
 	context.subscriptions.push(vscode.commands.registerCommand(commands.WorktreesButton, () => sendWorktreesButtonClickedEvent()))
 
 	context.subscriptions.push(
-		vscode.commands.registerCommand("cline.openFullScreen", async (targetColumn?: vscode.ViewColumn) => {
-			const showPanes = vscode.workspace.getConfiguration("cline").get<boolean>("showExplorerAndEditor", true)
+		vscode.commands.registerCommand("cline-studio.openFullScreen", async (targetColumn?: vscode.ViewColumn) => {
+			const showPanes = getStudioBooleanSetting("showExplorerAndEditor", true)
 			const column = targetColumn ?? (showPanes ? vscode.ViewColumn.Two : vscode.ViewColumn.One)
 			const existingPanel = webview.getPanel()
 			if (existingPanel) {
@@ -158,16 +189,16 @@ export async function activate(context: vscode.ExtensionContext) {
 				return
 			}
 
-			let panelTitle = "Cline Agent Studio"
+			let panelTitle = "Cline Studio"
 			try {
 				const buildInfo = require("./build-info.json")
 				if (buildInfo?.build) {
-					panelTitle = `Cline #${buildInfo.build}`
+					panelTitle = `Cline Studio #${buildInfo.build}`
 				}
 			} catch {}
 
 			const panel = vscode.window.createWebviewPanel(
-				"cline.fullScreenView",
+				"cline-studio.fullScreenView",
 				panelTitle,
 				column,
 				{
@@ -182,7 +213,7 @@ export async function activate(context: vscode.ExtensionContext) {
 			await webview.resolveWebviewPanel(panel)
 			if (showPanes) {
 				try {
-					// Lock the Cline editor group so clicking files in Explorer opens them in Group 1 without replacing Cline
+					// Lock the Cline Studio editor group so clicking files in Explorer opens them in Group 1 without replacing Cline Studio
 					await vscode.commands.executeCommand("workbench.action.lockEditorGroup")
 				} catch {}
 			}
@@ -190,11 +221,11 @@ export async function activate(context: vscode.ExtensionContext) {
 	)
 
 	context.subscriptions.push(
-		vscode.commands.registerCommand("cline.applyStudioLayout", async (showExplorerAndEditor?: boolean) => {
+		vscode.commands.registerCommand("cline-studio.applyStudioLayout", async (showExplorerAndEditor?: boolean) => {
 			const show =
 				typeof showExplorerAndEditor === "boolean"
 					? showExplorerAndEditor
-					: vscode.workspace.getConfiguration("cline").get<boolean>("showExplorerAndEditor", true)
+					: getStudioBooleanSetting("showExplorerAndEditor", true)
 			try {
 				await vscode.commands.executeCommand("workbench.action.closeAuxiliaryBar")
 				if (show) {
@@ -208,7 +239,7 @@ export async function activate(context: vscode.ExtensionContext) {
 						existingPanel.reveal(vscode.ViewColumn.Two)
 						await vscode.commands.executeCommand("workbench.action.lockEditorGroup")
 					} else {
-						await vscode.commands.executeCommand("cline.openFullScreen", vscode.ViewColumn.Two)
+						await vscode.commands.executeCommand("cline-studio.openFullScreen", vscode.ViewColumn.Two)
 					}
 				} else {
 					await vscode.commands.executeCommand("workbench.action.closeSidebar")
@@ -216,7 +247,7 @@ export async function activate(context: vscode.ExtensionContext) {
 					if (existingPanel) {
 						existingPanel.reveal(vscode.ViewColumn.One)
 					} else {
-						await vscode.commands.executeCommand("cline.openFullScreen", vscode.ViewColumn.One)
+						await vscode.commands.executeCommand("cline-studio.openFullScreen", vscode.ViewColumn.One)
 					}
 					await vscode.commands.executeCommand("workbench.action.unlockEditorGroup")
 					await vscode.commands.executeCommand("workbench.action.closeEditorsInOtherGroups")
@@ -274,7 +305,7 @@ export async function activate(context: vscode.ExtensionContext) {
 
 	// Register size testing commands in development mode
 	if (IS_DEV) {
-		vscode.commands.executeCommand("setContext", "cline.isDevMode", IS_DEV)
+		vscode.commands.executeCommand("setContext", "cline-studio.isDevMode", IS_DEV)
 		// Use dynamic import to avoid loading the module in production
 		import("./dev/commands/tasks")
 			.then((module) => {
@@ -349,37 +380,37 @@ export async function activate(context: vscode.ExtensionContext) {
 					// diagnostics themselves via getContextForCommand.
 					const actions: vscode.CodeAction[] = []
 
-					// Add to Cline (Always available)
-					const addAction = new vscode.CodeAction("Add to Cline", vscode.CodeActionKind.QuickFix)
+					// Add to Cline Studio (Always available)
+					const addAction = new vscode.CodeAction("Add to Cline Studio", vscode.CodeActionKind.QuickFix)
 					addAction.command = {
 						command: commands.AddToChat,
-						title: "Add to Cline",
+						title: "Add to Cline Studio",
 					}
 					actions.push(addAction)
 
-					// Explain with Cline (Always available)
-					const explainAction = new vscode.CodeAction("Explain with Cline", vscode.CodeActionKind.RefactorExtract) // Using a refactor kind
+					// Explain with Cline Studio (Always available)
+					const explainAction = new vscode.CodeAction("Explain with Cline Studio", vscode.CodeActionKind.RefactorExtract) // Using a refactor kind
 					explainAction.command = {
 						command: commands.ExplainCode,
-						title: "Explain with Cline",
+						title: "Explain with Cline Studio",
 					}
 					actions.push(explainAction)
 
-					// Improve with Cline (Always available)
-					const improveAction = new vscode.CodeAction("Improve with Cline", vscode.CodeActionKind.RefactorRewrite) // Using a refactor kind
+					// Improve with Cline Studio (Always available)
+					const improveAction = new vscode.CodeAction("Improve with Cline Studio", vscode.CodeActionKind.RefactorRewrite) // Using a refactor kind
 					improveAction.command = {
 						command: commands.ImproveCode,
-						title: "Improve with Cline",
+						title: "Improve with Cline Studio",
 					}
 					actions.push(improveAction)
 
-					// Fix with Cline (Only if diagnostics exist)
+					// Fix with Cline Studio (Only if diagnostics exist)
 					if (context.diagnostics.length > 0) {
-						const fixAction = new vscode.CodeAction("Fix with Cline", vscode.CodeActionKind.QuickFix)
+						const fixAction = new vscode.CodeAction("Fix with Cline Studio", vscode.CodeActionKind.QuickFix)
 						fixAction.isPreferred = true
 						fixAction.command = {
 							command: commands.FixWithCline,
-							title: "Fix with Cline",
+							title: "Fix with Cline Studio",
 						}
 						actions.push(fixAction)
 					}
@@ -560,7 +591,7 @@ ${ctx.cellJson || "{}"}
 	// Register the openWalkthrough command handler
 	context.subscriptions.push(
 		vscode.commands.registerCommand(commands.Walkthrough, async () => {
-			await vscode.commands.executeCommand("workbench.action.openWalkthrough", `${context.extension.id}#ClineWalkthrough`)
+			await vscode.commands.executeCommand("workbench.action.openWalkthrough", `${context.extension.id}#ClineStudioWalkthrough`)
 			telemetryService.captureButtonClick("command_openWalkthrough")
 		}),
 	)
@@ -599,13 +630,12 @@ ${ctx.cellJson || "{}"}
 
 	Logger.log(`[Cline] extension activated in ${performance.now() - activationStartTime} ms`)
 
-	// Auto-launch Studio Layout respecting cline.showExplorerAndEditor preference
-	const config = vscode.workspace.getConfiguration("cline")
-	if (config.get<boolean>("autoLaunchFullScreen", false)) {
-		const showPanes = config.get<boolean>("showExplorerAndEditor", true)
+	// Auto-launch Studio Layout respecting cline-studio.showExplorerAndEditor preference
+	if (getStudioBooleanSetting("autoLaunchFullScreen", false)) {
+		const showPanes = getStudioBooleanSetting("showExplorerAndEditor", true)
 		setTimeout(async () => {
 			try {
-				await vscode.commands.executeCommand("cline.applyStudioLayout", showPanes)
+				await vscode.commands.executeCommand("cline-studio.applyStudioLayout", showPanes)
 			} catch (err) {
 				Logger.error("Failed to auto-launch Cline Studio layout:", err)
 			}

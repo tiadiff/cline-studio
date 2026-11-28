@@ -37,7 +37,7 @@ class ClineTempManagerImpl {
 		// Windows: C:\Users\{user}\AppData\Local\Temp\cline
 		// Linux: /tmp/cline
 		const baseTempDir = os.tmpdir()
-		const clineTempDir = path.join(baseTempDir, "cline")
+		const clineTempDir = path.join(baseTempDir, "cline-studio")
 
 		try {
 			fs.mkdirSync(clineTempDir, { recursive: true })

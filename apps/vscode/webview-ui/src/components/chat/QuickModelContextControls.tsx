@@ -873,11 +873,18 @@ export const QuickModelContextControls: React.FC<QuickModelContextControlsProps>
 						<TooltipContent className="max-w-[360px] text-xs flex flex-col gap-1.5 p-2.5" side="top">
 							<div className="flex items-center justify-between gap-2 font-semibold">
 								<span>Orchestratore AI: {orchestratorState.enabled ? "ATTIVO" : "DISATTIVO"}</span>
-								{orchestratorState.revisionCount > 0 && (
-									<span className="rounded bg-white/[0.08] px-1.5 py-0.5 font-geist-mono text-[10px] text-[#fcd34d]">
-										Rev {orchestratorState.revisionCount}/{orchestratorState.maxRevisions}
-									</span>
-								)}
+								<div className="flex items-center gap-1">
+									{(orchestratorState.autonomousChainStep ?? 0) > 0 && (
+										<span className="rounded bg-[#10b981]/20 px-1.5 py-0.5 font-geist-mono text-[10px] text-[#6ee7b7]">
+											Auto #{orchestratorState.autonomousChainStep}
+										</span>
+									)}
+									{orchestratorState.revisionCount > 0 && (
+										<span className="rounded bg-white/[0.08] px-1.5 py-0.5 font-geist-mono text-[10px] text-[#fcd34d]">
+											Rev {orchestratorState.revisionCount}/{orchestratorState.maxRevisions}
+										</span>
+									)}
+								</div>
 							</div>
 
 							{lastEval && verdictMeta && (
@@ -920,7 +927,7 @@ export const QuickModelContextControls: React.FC<QuickModelContextControlsProps>
 								</div>
 							)}
 							<div className="text-[10.5px] opacity-70">
-								Clicca per {orchestratorState.enabled ? "disattivare" : "attivare"} la supervisione automatica di Prompt, Plan e Act.
+								Clicca per {orchestratorState.enabled ? "disattivare" : "attivare"} la supervisione automatica di Prompt, Plan, Act e l&apos;avvio autonomo dei task successivi.
 							</div>
 						</TooltipContent>
 						<TooltipTrigger asChild>
