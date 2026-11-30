@@ -275,7 +275,7 @@ export interface AgentExecutionConfig {
 	 * - At `hardThreshold`: triggers the consecutive-mistake-limit decision path.
 	 *
 	 * Set to `false` to explicitly disable. Omit or leave `undefined` for no detection.
-	 * The CLI enables this by default with `{ softThreshold: 3, hardThreshold: 5 }`.
+	 * The CLI enables this by default with `{ softThreshold: 5, hardThreshold: 7 }`.
 	 */
 	loopDetection?: false | Partial<LoopDetectionConfig>;
 }

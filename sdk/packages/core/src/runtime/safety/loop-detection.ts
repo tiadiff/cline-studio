@@ -159,10 +159,11 @@ export function checkRepeatedToolCall(
 			c.toolName === toolName &&
 			(c.signature === signature || c.normalizedSignature === normSig),
 	).length;
-	const sameToolInWindow =
-		toolName === "run_commands"
-			? state.recentCalls.filter((c) => c.toolName === "run_commands").length
-			: 0;
+	// NOTE: a previous heuristic counted *any* run_commands call in the window
+	// (regardless of command text or outcome) and hard-stopped after 8 in a
+	// row, warning after 6. Normal build/test/git workflows legitimately issue
+	// many distinct shell commands back to back, so that rule produced false
+	// "anti-loop" aborts. Only identical (or normalized-identical) calls count.
 	const effectiveCount = Math.max(
 		state.consecutiveIdenticalCount,
 		windowMatches,
@@ -172,11 +173,8 @@ export function checkRepeatedToolCall(
 		softWarning:
 			state.consecutiveIdenticalCount === config.softThreshold ||
 			(effectiveCount === config.softThreshold &&
-				state.consecutiveIdenticalCount < config.softThreshold) ||
-			sameToolInWindow === RECENT_CALL_WINDOW - 2,
-		hardEscalation:
-			effectiveCount >= config.hardThreshold ||
-			sameToolInWindow >= RECENT_CALL_WINDOW,
+				state.consecutiveIdenticalCount < config.softThreshold),
+		hardEscalation: effectiveCount >= config.hardThreshold,
 		effectiveCount,
 	};
 }
@@ -206,8 +204,8 @@ export interface LoopDetectionCall {
 }
 
 const DEFAULT_CONFIG: LoopDetectionConfig = {
-	softThreshold: 3,
-	hardThreshold: 5,
+	softThreshold: 5,
+	hardThreshold: 7,
 };
 
 /**
