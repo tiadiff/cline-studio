@@ -1,11 +1,20 @@
 import type { ClineMessage } from "@shared/ExtensionMessage"
 import type { Mode } from "@shared/storage/types"
-import { VSCodeButton } from "@vscode/webview-ui-toolkit/react"
 import type React from "react"
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { useExtensionState } from "../../../../../context/ExtensionStateContext"
+import { useOrchestratorState } from "../../../../../hooks/useOrchestratorState"
 import { type ButtonActionType, getButtonConfigFromState } from "../../shared/buttonConfig"
 import type { ButtonActionInvocation, ChatState, DraftSnapshot, MessageHandlers } from "../../types/chatTypes"
+
+const ORCHESTRATOR_AUTO_PROCEED_SECONDS = 300
+
+function formatCountdown(totalSeconds: number): string {
+	const clamped = Math.max(0, totalSeconds)
+	const minutes = Math.floor(clamped / 60)
+	const seconds = clamped % 60
+	return `${minutes}:${seconds.toString().padStart(2, "0")}`
+}
 
 function createActionInvocation(action: ButtonActionType, getDraftSnapshot: () => DraftSnapshot): ButtonActionInvocation {
 	switch (action) {
@@ -32,6 +41,8 @@ interface ActionButtonsProps {
 export const ActionButtons: React.FC<ActionButtonsProps> = ({ task, messages, chatState, mode, messageHandlers }) => {
 	const { getDraftSnapshot, setSendingDisabled } = chatState
 	const { turnState, foregroundCommandRunning } = useExtensionState()
+	const { orchestratorState } = useOrchestratorState()
+	const [autoProceedSecondsLeft, setAutoProceedSecondsLeft] = useState<number | null>(null)
 
 	// Tracks the ask the user last acted on. Clicking a footer button latches this so the
 	// buttons disable immediately (and survive the trailing bookkeeping re-renders before the
@@ -116,14 +127,36 @@ export const ActionButtons: React.FC<ActionButtonsProps> = ({ task, messages, ch
 		return () => window.removeEventListener("keydown", handleKeyDown)
 	}, [handleKeyDown])
 
+	const canInteract = Boolean(task) && buttonConfig.enableButtons && !isProcessing && !messageHandlers.recoveryActionInFlight
+
+	useEffect(() => {
+		if (!orchestratorState.enabled || buttonConfig.primaryAction !== "proceed" || !canInteract) {
+			setAutoProceedSecondsLeft(null)
+			return
+		}
+
+		setAutoProceedSecondsLeft(ORCHESTRATOR_AUTO_PROCEED_SECONDS)
+		const timer = window.setInterval(() => {
+			setAutoProceedSecondsLeft((prev) => {
+				if (prev === null || prev <= 1) {
+					window.clearInterval(timer)
+					handleActionClick(createActionInvocation("proceed", getDraftSnapshot))
+					return 0
+				}
+				return prev - 1
+			})
+		}, 1000)
+
+		return () => window.clearInterval(timer)
+	}, [orchestratorState.enabled, buttonConfig.primaryAction, canInteract, handleActionClick, getDraftSnapshot])
+
 	if (!task) {
 		return null
 	}
 
-	const { primaryText, secondaryText, primaryAction, secondaryAction, enableButtons } = buttonConfig
+	const { primaryText, secondaryText, primaryAction, secondaryAction } = buttonConfig
 	const hasButtons = primaryText || secondaryText
 	const isStreaming = task.partial === true
-	const canInteract = enableButtons && !isProcessing && !messageHandlers.recoveryActionInFlight
 
 	if (!hasButtons) {
 		return null
@@ -140,6 +173,9 @@ export const ActionButtons: React.FC<ActionButtonsProps> = ({ task, messages, ch
 					onClick={() => handleActionClick(createActionInvocation(primaryAction, getDraftSnapshot))}
 					type="button">
 					{primaryText}
+					{autoProceedSecondsLeft !== null && primaryAction === "proceed"
+						? ` (${formatCountdown(autoProceedSecondsLeft)})`
+						: ""}
 				</button>
 			)}
 			{secondaryText && secondaryAction && (
