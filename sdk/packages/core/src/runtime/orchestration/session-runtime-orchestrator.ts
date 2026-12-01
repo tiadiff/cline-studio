@@ -1241,7 +1241,7 @@ export class SessionRuntime {
 					if (verdict.kind === "soft" && verdict.message) {
 						return {
 							skip: true,
-							reason: `[LOOP PREVENTION BLOCK] ${verdict.message} This duplicate tool call was skipped before execution. You MUST change your strategy immediately and use a different tool or fallback approach.`,
+							reason: `[LOOP PREVENTION BLOCK] ${verdict.message} Skipped duplicate call; switch strategy or tool now.`,
 							appendContext: verdict.message,
 						};
 					}

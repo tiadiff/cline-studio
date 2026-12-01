@@ -1074,9 +1074,9 @@ export async function buildSessionConfig(input: SessionConfigInput): Promise<Cor
 		const preferredLanguageRaw = StateManager.get().getGlobalSettingsKey("preferredLanguage")
 		const preferredLanguage = getLanguageKey(preferredLanguageRaw as LanguageDisplay | undefined)
 		if (preferredLanguage && preferredLanguage !== DEFAULT_LANGUAGE_SETTINGS) {
-			systemPrompt = `${systemPrompt}\n\n# Preferred Language\n\nSpeak in ${preferredLanguage}.`
+			systemPrompt = `${systemPrompt}\n\nRespond in ${preferredLanguage}.`
 		} else {
-			systemPrompt = `${systemPrompt}\n\n# Preferred Language\n\nAlways communicate and answer exclusively in English.`
+			systemPrompt = `${systemPrompt}\n\nRespond in English.`
 		}
 	} catch (error) {
 		Logger.warn("[SessionFactory] Failed to inject preferredLanguage instructions:", error)

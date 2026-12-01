@@ -1,5 +1,5 @@
-import { beforeEach, describe, expect, it, vi } from "vitest"
 import type { ClineMessage } from "@shared/ExtensionMessage"
+import { beforeEach, describe, expect, it, vi } from "vitest"
 import {
 	applyPlanSafetyGuard,
 	buildAutonomousContinuationPrompt,
@@ -71,9 +71,7 @@ describe("LocalAiOrchestratorCoordinator", () => {
 			triggerActMode,
 			sendPlanRevisionPrompt,
 			startNextAutonomousTask:
-				overrides && "startNextAutonomousTask" in overrides
-					? overrides.startNextAutonomousTask
-					: startNextAutonomousTask,
+				overrides && "startNextAutonomousTask" in overrides ? overrides.startNextAutonomousTask : startNextAutonomousTask,
 		})
 	}
 
@@ -113,10 +111,7 @@ describe("LocalAiOrchestratorCoordinator", () => {
 				return {
 					ok: true,
 					json: async () => ({
-						data: [
-							{ id: "Qwen3.6-35B-Coding-Avanzato-60toks" },
-							{ id: "Qwen3.6-27B-CoderX-48K-115toks" },
-						],
+						data: [{ id: "Qwen3.6-35B-Coding-Avanzato-60toks" }, { id: "Qwen3.6-27B-CoderX-48K-115toks" }],
 					}),
 				}
 			}
@@ -169,7 +164,8 @@ describe("LocalAiOrchestratorCoordinator", () => {
 									content: JSON.stringify({
 										valid: true,
 										score: 9,
-										reasoning: "Il piano copre integralmente l'endpoint JWT, il middleware e i test richiesti.",
+										reasoning:
+											"Il piano copre integralmente l'endpoint JWT, il middleware e i test richiesti.",
 										missingPoints: [],
 										suggestedModifications: [],
 									}),
@@ -213,7 +209,8 @@ describe("LocalAiOrchestratorCoordinator", () => {
 									content: JSON.stringify({
 										valid: false,
 										score: 4,
-										reasoning: "Il piano non include la validazione del token JWT e la gestione degli errori 401.",
+										reasoning:
+											"Il piano non include la validazione del token JWT e la gestione degli errori 401.",
 										missingPoints: ["Manca middleware di verifica JWT"],
 										suggestedModifications: [
 											"Aggiungere il middleware di verifica del token JWT",
@@ -264,7 +261,8 @@ describe("LocalAiOrchestratorCoordinator", () => {
 										valid: false,
 										score: 6,
 										isAcceptableFallback: true,
-										reasoning: "Il piano ha qualche imprecisione di naming, ma i passaggi essenziali ci sono.",
+										reasoning:
+											"Il piano ha qualche imprecisione di naming, ma i passaggi essenziali ci sono.",
 										missingPoints: ["Dettaglio naming endpoint"],
 										suggestedModifications: ["Aggiusta il nome della route"],
 									}),
@@ -278,9 +276,9 @@ describe("LocalAiOrchestratorCoordinator", () => {
 		}) as any
 
 		const coordinator = createCoordinator(true)
-			// maxPlanRevisions is 3 by default; simulate having already performed 3 revisions
-			; (coordinator as any).planRevisionCount = 3
-			; (coordinator as any).initialUserPrompt = "Crea un endpoint di login"
+		// maxPlanRevisions is 3 by default; simulate having already performed 3 revisions
+		;(coordinator as any).planRevisionCount = 3
+		;(coordinator as any).initialUserPrompt = "Crea un endpoint di login"
 
 		clineMessages = [
 			{ ts: 100, type: "say", say: "task", text: "Crea un endpoint di login", partial: false },
@@ -329,8 +327,8 @@ describe("LocalAiOrchestratorCoordinator", () => {
 		}) as any
 
 		const coordinator = createCoordinator(true)
-			; (coordinator as any).planRevisionCount = 3
-			; (coordinator as any).initialUserPrompt = "Crea un endpoint di login"
+		;(coordinator as any).planRevisionCount = 3
+		;(coordinator as any).initialUserPrompt = "Crea un endpoint di login"
 
 		clineMessages = [
 			{ ts: 100, type: "say", say: "task", text: "Crea un endpoint di login", partial: false },
@@ -428,7 +426,7 @@ describe("LocalAiOrchestratorCoordinator", () => {
 				const sys = body.messages?.[0]?.content ?? ""
 				const usr = body.messages?.[1]?.content ?? ""
 
-				if (sys.includes("operational technical specification")) {
+				if (sys.includes("technical spec for Plan Mode")) {
 					return {
 						ok: true,
 						json: async () => ({
@@ -449,7 +447,7 @@ describe("LocalAiOrchestratorCoordinator", () => {
 						}),
 					}
 				}
-				if (sys.includes("Verify whether the Plan adequately addresses")) {
+				if (sys.includes("Evaluate whether the Plan satisfies")) {
 					return {
 						ok: true,
 						json: async () => ({
@@ -492,8 +490,7 @@ describe("LocalAiOrchestratorCoordinator", () => {
 										verifiedPoints: [
 											actEvalCount === 1 ? "Built wrapper script" : "Added escaping unit tests",
 										],
-										issuesOrPending:
-											actEvalCount === 1 ? ["Path escaping fails with spaces on Windows"] : [],
+										issuesOrPending: actEvalCount === 1 ? ["Path escaping fails with spaces on Windows"] : [],
 										proposedNextAction:
 											actEvalCount === 1
 												? "Harden Windows path escaping and add unit tests for spaces in log directories."
@@ -745,10 +742,7 @@ describe("LocalAiOrchestratorCoordinator", () => {
 				return {
 					ok: true,
 					json: async () => ({
-						data: [
-							{ id: "Qwen3.6-35B-Coding-Avanzato-60toks" },
-							{ id: "TwIL-8B-Reasoning-96K-80toks" },
-						],
+						data: [{ id: "Qwen3.6-35B-Coding-Avanzato-60toks" }, { id: "TwIL-8B-Reasoning-96K-80toks" }],
 					}),
 				}
 			}

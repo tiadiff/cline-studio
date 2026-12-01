@@ -521,10 +521,5 @@ export function findFileEditingCommand(
  * Tool error returned in place of executing a blocked command in plan mode.
  */
 export function formatPlanModeBlockedCommandError(reason: string): string {
-	return (
-		`Command not executed: ${reason} can modify files, and file modifications are blocked in plan mode. ` +
-		"You are in PLAN MODE — explore, analyze, and present a plan; do not make changes. " +
-		"Use read-only commands to inspect the project (redirecting output to /tmp, or %TEMP% on Windows, is allowed), " +
-		"and if this change is part of the task, put it in your plan so it can run after the user approves switching to act mode."
-	);
+	return `Command not executed: ${reason} mutates state (blocked in PLAN MODE). Use read-only commands and put mutations in your plan for act mode.`;
 }

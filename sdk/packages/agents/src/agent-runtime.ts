@@ -72,7 +72,7 @@ const MAX_TOKENS_INCOMPLETE_TURN_MESSAGE =
 const MAX_TOKENS_RECOVERY_LIMIT = 3;
 /** Nudge appended after an output-limit cut-off, asking for more concise output. */
 const MAX_TOKENS_RECOVERY_NUDGE =
-	"Your previous response was cut off because it reached the model's output-token limit before finishing. Keep responses concise: take one small step at a time, avoid long explanations, and write large files or command output in smaller chunks across multiple tool calls.";
+	"Previous response hit the output-token limit. Be concise: take one small step at a time and split large edits across smaller calls.";
 
 /**
  * How many times to retry a model turn that failed with a transient,

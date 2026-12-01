@@ -13,23 +13,20 @@ const WORKSPACE_CONFIGURATION_MARKER = "# Workspace Configuration";
  * instructions because they do not use the plan/act workflow.
  */
 export const MODE_TAG_INSTRUCTIONS = `# Plan / Act Modes
-User messages are wrapped in <user_input mode="...">. The latest mode governs: "plan" restricts actions to read-only inspection; "act"/"yolo" allows execution and edits. <mode_notice> marks mode switches.`;
+Messages use <user_input mode="...">. Latest mode governs: "plan" = read-only; "act"/"yolo" = edits/execution. <mode_notice> marks switches.`;
 
 const PLAN_MODE_INSTRUCTIONS_BASE = `# Plan Mode
-You are in Plan mode. Explore, analyze, and plan — do NOT implement or mutate state.
-- Gather context, inspect files, and ask clarifying questions if ambiguous.
-- Present a clear, structured implementation plan with tradeoffs.
-- Prohibited: file edits, destructive actions, or state changes (installs, migrations, git writes).
-- Allowed: run_commands strictly for read-only inspection (grep, cat, git diff/status). Mutating commands are blocked.
-- CRITICAL ANTI-LOOP: Once you have read the relevant files, STOP calling read_files or other tools! Never re-read the same file range twice. Output your structured plan in plain text with NO tool calls to finish your turn.`;
+Read-only planning mode — explore, analyze, and plan; do NOT edit files or mutate state (no installs, writes, or git mutations).
+- Use \`run_commands\` strictly for read-only inspection (mutating commands are blocked).
+- Once you have enough context, stop calling tools and output your structured plan (or direct answer) in plain text. Never re-read the same file range.`;
 
 export const PLAN_MODE_INSTRUCTIONS = `${PLAN_MODE_INSTRUCTIONS_BASE}
 
-Once the user has reviewed your plan and explicitly approved it in a follow-up message, use the switch_to_act_mode tool to switch to act mode and begin implementation. Calling switch_to_act_mode immediately starts execution, so never call it in the same turn you present a plan and never treat the original task request as approval -- end your turn after presenting the plan and wait for the user's response.`;
+After presenting your plan, stop and wait for explicit user approval in a follow-up message before calling switch_to_act_mode (never call it in the same turn or treat the initial request as approval).`;
 
 export const PLAN_MODE_INSTRUCTIONS_MANUAL_SWITCH = `${PLAN_MODE_INSTRUCTIONS_BASE}
 
-Once you have presented your plan, end your turn and wait for the user's response. You do NOT have the ability to switch to act mode yourself -- the user must do it manually with the Plan/Act toggle once they are satisfied with the plan. If the task requires tools that are only available in act mode, ask the user to "toggle to Act mode" (use those words).`;
+After presenting your plan, end your turn and wait—you cannot switch modes yourself; the user must use the Plan/Act toggle. If act-only tools are needed, ask them to "toggle to Act mode".`;
 
 function redactRemoteUrlCredentials(remote: string): string {
 	const schemeEnd = remote.indexOf("://");
@@ -176,9 +173,15 @@ export function buildClineSystemPrompt(
 		.filter(Boolean)
 		.join("\n\n");
 
+	const shellLine =
+		platform === "win32"
+			? "\n5. Shell: PowerShell (pwsh) — use PowerShell syntax, never cmd.exe commands."
+			: "";
+
 	return basePrompt
 		.replace("{{PLATFORM_NAME}}", platform)
 		.replace("{{CWD}}", workspaceRoot)
+		.replace("{{SHELL_LINE}}", shellLine)
 		.replace("{{CURRENT_DATE}}", new Date().toLocaleDateString())
 		.replace("{{IDE_NAME}}", ide)
 		.replace(

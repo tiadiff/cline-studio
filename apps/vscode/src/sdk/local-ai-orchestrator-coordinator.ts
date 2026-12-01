@@ -139,17 +139,17 @@ export const ORCHESTRATOR_REVISION_PREFIX = "[ORCHESTRATOR PLAN FEEDBACK]"
 
 // --- Safety net: deterministic detection of destructive operations in plans / auto-answers ---
 // (The runtime also blocks them at execution time; this stops them before Act Mode even starts.)
-const DESTRUCTIVE_TARGET = String.raw`(?:\/\*?|~[\\/]?\*?|\$\{?home\}?\S*|\$env:(?:userprofile|systemroot|windir)\S*|%(?:userprofile|systemroot|windir)%\S*|[a-z]:[\\/]?\*?|\*(?:\.\*)?|\.[\\/]?\*?|\.\.[\\/]?\S*|\S*(?:auth_config\.json|chatstudio[\\/]data|cline-kiosk[\\/]data|[\\/]\.git\b|\bmodels[\\/])\S*)`
+const DESTRUCTIVE_TARGET = String.raw`(?:\/\*?|~[\\/]?\*?|\$\{?home\}?\S*|\$env:(?:userprofile|systemroot|windir)\S*|%(?:userprofile|systemroot|windir)%\S*|[a-z]:[\\/]?\*?|\*(?:\.\*)?|\.[\\/]?\*?|\.\.[\\/]?\S*|(?:\S*[\\/])?\.git(?:[\\/]\S*)?|\S*(?:auth_config\.json|chatstudio[\\/]data|cline-kiosk[\\/]data|\bmodels[\\/])\S*)`
 const DESTRUCTIVE_OPERATION_PATTERNS: Array<{ re: RegExp; label: string }> = [
 	{
 		re: new RegExp(
-			String.raw`\b(?:rm|remove-item|ri|del|erase|rd|rmdir)\b(?:\s+[-/][\w:]+)*\s+${DESTRUCTIVE_TARGET}(?=[\s\x60'")]|$)`,
+			String.raw`\b(?:rm|remove-item|ri|del|erase|rd|rmdir)\b(?:\s+(?:--(?=\s)|[-/][\w:-]+))*\s+['"\x60]?${DESTRUCTIVE_TARGET}(?=[\s\x60'")]|$)`,
 			"i",
 		),
 		label: "recursive/bulk deletion of a root, home, drive, parent folder, project root or protected data",
 	},
 	{ re: /\bgit\s+reset\b[^\n]*--hard/i, label: "git reset --hard" },
-	{ re: /\bgit\s+clean\b[^\n]*\s-[a-z]*f/i, label: "git clean -f" },
+	{ re: /\bgit\s+clean\b[^\n]*(?:\s--force\b|\s-[a-z]*f\b)/i, label: "git clean -f" },
 	{ re: /\bgit\s+push\b[^\n]*(?:\s--force(?![-\w])|\s-[a-z]*f\b)/i, label: "git force push" },
 	{
 		re: /\bformat(?:\.com)?\s+[a-z]:|\bformat-volume\b|\bdiskpart\b|\bmkfs(?:\.\w+)?\b|\bclear-disk\b/i,
@@ -158,7 +158,7 @@ const DESTRUCTIVE_OPERATION_PATTERNS: Array<{ re: RegExp; label: string }> = [
 	{ re: /\bdrop\s+(?:database|schema|table)\b|\btruncate\s+table\b/i, label: "destructive SQL" },
 	{ re: /\bshutdown(?:\.exe)?\s+[/-][srphi]\b|\b(?:stop|restart)-computer\b/i, label: "machine shutdown/restart" },
 	{
-		re: /\btaskkill\b[^\n]*\/im\s+(?:\*|"?(?:explorer|svchost|llama-server|sd-server|localaitray)\b)/i,
+		re: /\btaskkill\b[^\n]*[/-]im\s+(?:\*|['"]?(?:explorer|svchost|llama-server|sd-server|localaitray)\b)/i,
 		label: "killing critical processes",
 	},
 	{
@@ -205,6 +205,7 @@ export function applyPlanSafetyGuard(decision: OrchestratorPlanDecision, planTex
 		suggestedModifications: [modification, ...decision.suggestedModifications],
 	}
 }
+
 export const ORCHESTRATOR_AUTONOMOUS_CONTEXT_PREFIX = "Context from the previous task:"
 
 interface AutonomousChainEntry {
@@ -220,6 +221,24 @@ interface PendingAutonomousHandoff {
 	sourceSessionId: string
 }
 
+type PendingPlanAction =
+	| {
+			type: "trigger_act"
+			actModelId?: string
+			statusTs: number
+			buildApprovedCard: (actActionText: string) => string
+			pushLog: (step: string) => void
+			notificationTitle: string
+			notificationBody: string
+			updateCardAfterSwitch: boolean
+	  }
+	| {
+			type: "send_revision"
+			revisionPrompt: string
+			statusTs: number
+			traceLogs: string[]
+	  }
+
 function isDegenerateProposedAction(action?: string): boolean {
 	const cleaned = (action ?? "")
 		.trim()
@@ -228,7 +247,7 @@ function isDegenerateProposedAction(action?: string): boolean {
 	if (!cleaned || cleaned.length < 6) {
 		return true
 	}
-	return /^(none|n\/a|na|nothing|no\s+further\s+action(\s+needed|\s+required)?|no\s+next\s+action|no\s+changes?\s+needed|done|completed|all\s+done)$/.test(
+	return /^(none|n\/a|na|nothing|nothing\s+to\s+do|no\s+(?:further\s+)?actions?(\s+needed|\s+required)?|no\s+next\s+action|no\s+changes?\s+needed|done|completed|all\s+done)$/.test(
 		cleaned,
 	)
 }
@@ -251,6 +270,10 @@ function stripAutonomousPromptPreamble(prompt: string): string {
 		return (closingIdx !== -1 ? after.slice(0, closingIdx) : after).trim()
 	}
 	return trimmed
+}
+
+function stripOrchestratorEvaluationBlock(text: string): string {
+	return text.replace(/\s*<orchestrator_evaluation>[\s\S]*?<\/orchestrator_evaluation>\s*/gi, "").trim()
 }
 
 export function buildAutonomousContinuationPrompt(params: {
@@ -290,7 +313,7 @@ export function buildAutonomousContinuationPrompt(params: {
 		"",
 		`Next task to plan and implement (Proposed Next Change): ${cleanProposed}`,
 		"",
-		"Start in Plan Mode: inspect the current workspace state to confirm what is already in place from the previous task, and produce a concrete, verifiable implementation plan for this next change.",
+		"Start in Plan Mode: inspect current workspace state and present a concrete plan for this change.",
 	].join("\n")
 }
 
@@ -305,13 +328,20 @@ const USER_BLOCKING_ASKS: ReadonlySet<ClineAsk> = new Set<ClineAsk>([
 	"mistake_limit_reached",
 ])
 
+function createAbortError(message = "Aborted"): Error {
+	const err = new Error(message)
+	err.name = "AbortError"
+	return err
+}
+
 function formatClock(ts = Date.now()): string {
 	const d = new Date(ts)
 	return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}:${String(d.getSeconds()).padStart(2, "0")}.${String(d.getMilliseconds()).padStart(3, "0")}`
 }
 
 function formatDuration(ms: number): string {
-	return ms < 1000 ? `${Math.max(0, Math.round(ms))}ms` : `${(ms / 1000).toFixed(2)}s`
+	const safeMs = Number.isFinite(ms) ? Math.max(0, ms) : 0
+	return safeMs < 1000 ? `${Math.round(safeMs)}ms` : `${(safeMs / 1000).toFixed(2)}s`
 }
 
 function formatEffortLabel(effort: OrchestratorReasoningEffort): string {
@@ -319,7 +349,8 @@ function formatEffortLabel(effort: OrchestratorReasoningEffort): string {
 }
 
 function buildScoreMeter(score: number): string {
-	const clamped = Math.max(1, Math.min(10, Math.round(score)))
+	const safeScore = Number.isFinite(score) ? score : 5
+	const clamped = Math.max(1, Math.min(10, Math.round(safeScore)))
 	const dot = clamped >= 8 ? "🟢" : clamped >= 6 ? "🟡" : "🔴"
 	return `${dot.repeat(clamped)}${"⚪".repeat(10 - clamped)} **${clamped}/10**`
 }
@@ -361,7 +392,7 @@ function buildLiveCardMarkdown(params: {
 		`## 🛡️ AI Supervisor — ${title} • \`${formatDuration(elapsedMs)}\``,
 		`> ${liveActivity.replace(/\n/g, "\n> ")}`,
 		"",
-		`- ${pipelineLine.replace(/\n/g, "\n")}`,
+		`- ${pipelineLine}`,
 		...(metaLine ? [`- ${metaLine}`] : []),
 	]
 
@@ -371,7 +402,8 @@ function buildLiveCardMarkdown(params: {
 	}
 	if (liveOutput) {
 		const tailOut = liveOutput.length > 500 ? `...${liveOutput.slice(-500)}` : liveOutput
-		lines.push("", `**Partial JSON Output:**`, `\`\`\`json\n${tailOut}\n\`\`\``)
+		const fence = tailOut.includes("```") ? "````" : "```"
+		lines.push("", `**Partial JSON Output:**`, `${fence}json\n${tailOut}\n${fence}`)
 	}
 	lines.push("", `---`, `**Live Log:**`, ...traceLogs.slice(-5).map((l) => `- ${l}`))
 	return lines.join("\n")
@@ -391,15 +423,16 @@ function formatTelemetryBar(orchestratorModel: string, totalMs: number, metrics:
 }
 
 function formatThinkingPreview(thinkingText: string, estimatedTokens: number, maxChars = 1100): string {
-	if (!thinkingText) {
+	const trimmed = thinkingText.trim()
+	if (!trimmed) {
 		return ""
 	}
-	const trimmed = thinkingText.trim()
 	const preview =
 		trimmed.length > maxChars
 			? `${trimmed.slice(0, Math.floor(maxChars * 0.45)).trim()}\n...\n${trimmed.slice(-Math.floor(maxChars * 0.45)).trim()}`
 			: trimmed
-	return `**Supervisor Internal Reasoning (~${estimatedTokens} tok):**\n\`\`\`text\n${preview}\n\`\`\``
+	const fence = preview.includes("```") ? "````" : "```"
+	return `**Supervisor Internal Reasoning (~${estimatedTokens} tok):**\n${fence}text\n${preview}\n${fence}`
 }
 
 // Windows toast notifications.
@@ -499,28 +532,101 @@ function estimateTokens(text: string): number {
 }
 
 function extractThinkingBlocks(raw: string): string {
+	if (!raw) {
+		return ""
+	}
 	const matches: string[] = []
-	for (const regex of [
-		/<think>([\s\S]*?)(?:<\/think>|$)/gi,
-		/<\|channel\|?>thought([\s\S]*?)(?:<\|channel\|?>|<\|end\|?>|$)/gi,
-	]) {
-		let m = regex.exec(raw)
-		while (m !== null) {
-			if (m[1]?.trim()) {
-				matches.push(m[1].trim())
-			}
-			m = regex.exec(raw)
+	const thinkRegex = /<think>([\s\S]*?)(?:<\/think>|$)/gi
+	let m = thinkRegex.exec(raw)
+	while (m !== null) {
+		if (m[1]?.trim()) {
+			matches.push(m[1].trim())
 		}
+		m = thinkRegex.exec(raw)
+	}
+
+	// Handle models whose chat template pre-injects "<think>" in the prompt so output starts directly with reasoning + "</think>"
+	const withoutMatchedThink = raw.replace(/<think>[\s\S]*?(?:<\/think>|$)/gi, "")
+	const strayCloseMatch = /<\/think>/i.exec(withoutMatchedThink)
+	if (strayCloseMatch) {
+		const leadingThought = withoutMatchedThink.slice(0, strayCloseMatch.index).trim()
+		if (leadingThought && !leadingThought.startsWith("{") && !leadingThought.startsWith("```")) {
+			matches.unshift(leadingThought)
+		}
+	}
+
+	const channelRegex = /<\|?channel\|?>thought([\s\S]*?)(?:<\|?channel\|?>|<\|?end\|?>|$)/gi
+	m = channelRegex.exec(raw)
+	while (m !== null) {
+		if (m[1]?.trim()) {
+			matches.push(m[1].trim())
+		}
+		m = channelRegex.exec(raw)
 	}
 	return matches.join("\n").trim()
 }
 
 function stripThinkingBlocks(raw: string): string {
-	return raw
+	if (!raw) {
+		return ""
+	}
+	let stripped = raw
 		.replace(/<think>[\s\S]*?<\/think>/gi, "")
 		.replace(/<think>[\s\S]*$/gi, "")
-		.replace(/<\|channel\|?>thought[\s\S]*?(?:<\|channel\|?>|<\|end\|?>|$)/gi, "")
-		.trim()
+		.replace(/<\|?channel\|?>thought[\s\S]*?(?:<\|?channel\|?>|<\|?end\|?>|$)/gi, "")
+	const strayCloseMatch = /<\/think>/i.exec(stripped)
+	if (strayCloseMatch) {
+		const beforeClose = stripped.slice(0, strayCloseMatch.index).trimStart()
+		if (!beforeClose.startsWith("{") && !beforeClose.startsWith("```")) {
+			stripped = stripped.slice(strayCloseMatch.index + strayCloseMatch[0].length)
+		}
+	}
+	return stripped.trim()
+}
+
+function parseBooleanField(value: unknown): boolean | undefined {
+	if (typeof value === "boolean") {
+		return value
+	}
+	if (typeof value === "string") {
+		const normalized = value.trim().toLowerCase()
+		if (normalized === "true") {
+			return true
+		}
+		if (normalized === "false") {
+			return false
+		}
+	}
+	return undefined
+}
+
+function parseScoreField(value: unknown): number | undefined {
+	let num: number | undefined
+	if (typeof value === "number" && Number.isFinite(value)) {
+		num = value
+	} else if (typeof value === "string") {
+		const match = /^\s*(\d+(?:\.\d+)?)(?:\s*\/\s*10)?\s*$/.exec(value)
+		if (match) {
+			const parsed = Number(match[1])
+			if (Number.isFinite(parsed)) {
+				num = parsed
+			}
+		}
+	}
+	if (num === undefined) {
+		return undefined
+	}
+	return Math.max(1, Math.min(10, Math.round(num)))
+}
+
+function extractPartialJsonStringField(text: string, fieldName: string): string | undefined {
+	const regex = new RegExp(`"${fieldName}"\\s*:\\s*"((?:[^"\\\\]|\\\\.)*)`, "i")
+	const match = regex.exec(text)
+	if (!match?.[1]) {
+		return undefined
+	}
+	const unescaped = match[1].replace(/\\"/g, '"').replace(/\\n/g, " ").replace(/\\\\/g, "\\").trim()
+	return unescaped || undefined
 }
 
 function tryParseJsonRecord(jsonSlice: string): Record<string, unknown> | undefined {
@@ -543,9 +649,21 @@ function extractBalancedJsonObjects(text: string): string[] {
 	let depth = 0
 	let inString = false
 	let isEscaped = false
+	let backtracks = 0
+	const maxBacktracks = 20
 
 	for (let i = 0; i < text.length; i++) {
 		const ch = text[i]
+		if (depth === 0) {
+			if (ch === "{") {
+				startIdx = i
+				depth = 1
+				inString = false
+				isEscaped = false
+			}
+			continue
+		}
+
 		if (inString) {
 			if (isEscaped) {
 				isEscaped = false
@@ -556,39 +674,51 @@ function extractBalancedJsonObjects(text: string): string[] {
 			}
 			continue
 		}
+
 		if (ch === '"') {
 			inString = true
 			continue
 		}
+
 		if (ch === "{") {
-			if (depth === 0) {
-				startIdx = i
-			}
 			depth++
-		} else if (ch === "}" && depth > 0) {
+		} else if (ch === "}") {
 			depth--
 			if (depth === 0 && startIdx !== -1) {
 				results.push(text.slice(startIdx, i + 1))
 				startIdx = -1
 			}
 		}
+
+		// If we reach the end with an unclosed outer '{' (e.g. stray brace in prose), retry after that brace
+		if (i === text.length - 1 && depth > 0 && startIdx !== -1 && backtracks < maxBacktracks) {
+			backtracks++
+			i = startIdx
+			startIdx = -1
+			depth = 0
+			inString = false
+			isEscaped = false
+		}
 	}
 	return results
 }
 
-function extractFirstJsonObject(raw: string): Record<string, unknown> | undefined {
+function extractFirstJsonObject(
+	raw: string,
+	predicate?: (obj: Record<string, unknown>) => boolean,
+): Record<string, unknown> | undefined {
 	const cleaned = stripThinkingBlocks(raw)
-	for (const source of [cleaned, raw]) {
-		if (!source) {
-			continue
-		}
+	const sources = cleaned && cleaned !== raw ? [cleaned, raw] : [raw]
+
+	const collectFromSource = (source: string): Record<string, unknown>[] => {
+		const candidates: Record<string, unknown>[] = []
 		const fencedRegex = /```(?:json)?\s*([\s\S]*?)```/gi
 		let match = fencedRegex.exec(source)
 		while (match !== null) {
 			for (const slice of extractBalancedJsonObjects(match[1].trim())) {
 				const parsed = tryParseJsonRecord(slice)
 				if (parsed) {
-					return parsed
+					candidates.push(parsed)
 				}
 			}
 			match = fencedRegex.exec(source)
@@ -596,16 +726,42 @@ function extractFirstJsonObject(raw: string): Record<string, unknown> | undefine
 		for (const slice of extractBalancedJsonObjects(source)) {
 			const parsed = tryParseJsonRecord(slice)
 			if (parsed) {
-				return parsed
+				candidates.push(parsed)
 			}
 		}
-		const firstBrace = source.indexOf("{")
-		const lastBrace = source.lastIndexOf("}")
-		if (firstBrace !== -1 && lastBrace > firstBrace) {
-			const parsed = tryParseJsonRecord(source.slice(firstBrace, lastBrace + 1))
-			if (parsed) {
-				return parsed
+		if (candidates.length === 0) {
+			const firstBrace = source.indexOf("{")
+			const lastBrace = source.lastIndexOf("}")
+			if (firstBrace !== -1 && lastBrace > firstBrace) {
+				const parsed = tryParseJsonRecord(source.slice(firstBrace, lastBrace + 1))
+				if (parsed) {
+					candidates.push(parsed)
+				}
 			}
+		}
+		return candidates
+	}
+
+	if (predicate) {
+		for (const source of sources) {
+			if (!source) {
+				continue
+			}
+			const matched = collectFromSource(source).find(predicate)
+			if (matched) {
+				return matched
+			}
+		}
+		return undefined
+	}
+
+	for (const source of sources) {
+		if (!source) {
+			continue
+		}
+		const candidates = collectFromSource(source)
+		if (candidates.length > 0) {
+			return candidates[0]
 		}
 	}
 	return undefined
@@ -617,17 +773,26 @@ function synthesizeEvaluationFromReasoning(
 	contentText: string,
 	workspaceSnapshot: string,
 ): OrchestratorPromptEvaluation {
-	const combined = (contentText || thinkingText || "").trim()
+	const trimmedContent = contentText.trim()
+	const partialObjective = extractPartialJsonStringField(trimmedContent, "objective")
+	const looksLikeTruncatedJson = trimmedContent.startsWith("{") || trimmedContent.startsWith("```")
+	const combined = (!looksLikeTruncatedJson && trimmedContent ? trimmedContent : thinkingText || "").trim()
 	const sentences = combined
 		.split(/[\n.]+/)
 		.map((s) => s.replace(/^[-*•\d.)+\s]+/, "").trim())
-		.filter((s) => s.length > 20 && s.toLowerCase() !== rawPrompt.toLowerCase())
+		.filter(
+			(s) =>
+				s.length > 20 && s.toLowerCase() !== rawPrompt.toLowerCase() && !/^"[\w]+"\s*:/.test(s) && !/^[{}[\],]+$/.test(s),
+		)
+
+	const objectiveCandidate =
+		partialObjective && partialObjective.toLowerCase() !== rawPrompt.toLowerCase() ? partialObjective : sentences[0]
 
 	return {
 		isClear: rawPrompt.split(/\s+/).length >= 5,
 		qualityScore: rawPrompt.split(/\s+/).length >= 12 ? 8 : 6,
 		objective:
-			sentences[0] ||
+			objectiveCandidate ||
 			`Analyze the request in detail ("${rawPrompt}"), verify the actual state of the files in the workspace, and formulate a complete operational plan.`,
 		technicalContext: workspaceSnapshot
 			? `Workspace state detected by the Orchestrator:\n${workspaceSnapshot.slice(0, 600)}`
@@ -726,6 +891,8 @@ export class LocalAiOrchestratorCoordinator {
 	private lastEvaluatedActTs = 0
 	private isEvaluatingAct = false
 	private activeAbortController?: AbortController
+	private evaluationGeneration = 0
+	private lastAllocatedCardTs = 0
 	private persistedCards = new Map<number, PersistedOrchestratorCard>()
 
 	private autonomousChainDepth = 0
@@ -739,6 +906,7 @@ export class LocalAiOrchestratorCoordinator {
 
 	private cachedAvailableModels: string[] = []
 	private cachedModelsFetchedAt = 0
+	private isIdleVramCleanupInFlight = false
 
 	// Auto-retry watchdog state (active only while Orchestrator is enabled)
 	private readonly retryWatchdogIntervalMs: number
@@ -754,7 +922,7 @@ export class LocalAiOrchestratorCoordinator {
 	constructor(private readonly options: LocalAiOrchestratorOptions) {
 		this.enabled = options.initialEnabled ?? false
 		this.gatewayBaseUrl = (options.gatewayBaseUrl ?? "http://127.0.0.1:8080").replace(/\/+$/, "")
-		this.maxPlanRevisions = options.maxPlanRevisions ?? 3
+		this.maxPlanRevisions = Math.max(0, options.maxPlanRevisions ?? 3)
 		this.autoChainDelayMs = Math.max(0, options.autoChainDelayMs ?? 1500)
 		this.retryWatchdogIntervalMs = Math.max(20, options.retryWatchdogIntervalMs ?? 4_000)
 		this.retryWatchdogDebounceMs = Math.max(0, options.retryWatchdogDebounceMs ?? 5_000)
@@ -798,6 +966,16 @@ export class LocalAiOrchestratorCoordinator {
 		this.abortActiveEvaluation()
 	}
 
+	private isEvaluationCurrent(evalGen: number): boolean {
+		return this.enabled && this.evaluationGeneration === evalGen
+	}
+
+	private allocateCardTs(): number {
+		const now = Date.now()
+		this.lastAllocatedCardTs = now > this.lastAllocatedCardTs ? now : this.lastAllocatedCardTs + 1
+		return this.lastAllocatedCardTs
+	}
+
 	/** Called when a turn enters error state so the Retry watchdog begins its debounce timer immediately. */
 	notifyTurnError(): void {
 		if (!this.enabled) {
@@ -836,8 +1014,14 @@ export class LocalAiOrchestratorCoordinator {
 		const messages = this.options.getClineMessages()
 		for (let i = messages.length - 1; i >= 0; i--) {
 			const msg = messages[i]
+			if (msg.type === "say" && (msg.say === "task" || msg.say === "user_feedback" || msg.say === "completion_result")) {
+				return false
+			}
 			if ((msg.type === "ask" && msg.ask === "api_req_failed") || (msg.type === "say" && msg.say === "error")) {
-				const text = (msg.text ?? "").toLowerCase()
+				const text = (msg.text ?? "").trim().toLowerCase()
+				if (!text) {
+					continue
+				}
 				if (
 					text.includes("unauthorized") ||
 					text.includes("invalid api key") ||
@@ -864,7 +1048,13 @@ export class LocalAiOrchestratorCoordinator {
 			this.retryExhaustedLogged = false
 			return
 		}
-		if (this.status !== "idle" || this.options.isSessionRunning() || this.options.isRecoveryInFlight?.()) {
+		if (
+			this.status !== "idle" ||
+			this.isEvaluatingPlan ||
+			this.isEvaluatingAct ||
+			this.options.isSessionRunning() ||
+			this.options.isRecoveryInFlight?.()
+		) {
 			return
 		}
 		if (this.isNonRetryableErrorInMessages()) {
@@ -874,7 +1064,6 @@ export class LocalAiOrchestratorCoordinator {
 		const now = Date.now()
 		if (this.errorPhaseObservedAt === undefined) {
 			this.errorPhaseObservedAt = now
-			return
 		}
 
 		this.autoRetryTimestamps = this.autoRetryTimestamps.filter((ts) => now - ts < this.retryWatchdogWindowMs)
@@ -917,6 +1106,7 @@ export class LocalAiOrchestratorCoordinator {
 
 	cancelPendingAutonomousHandoff(resetChain = false): void {
 		this.handoffGeneration += 1
+		const wasWaitingForHandoff = Boolean(this.pendingHandoffTimer || this.pendingHandoffResolve)
 		if (this.pendingHandoffTimer) {
 			clearTimeout(this.pendingHandoffTimer)
 			this.pendingHandoffTimer = undefined
@@ -927,6 +1117,9 @@ export class LocalAiOrchestratorCoordinator {
 			resolve(false)
 		}
 		this.isHandoffInProgress = false
+		if (wasWaitingForHandoff && !this.isEvaluatingAct && !this.isEvaluatingPlan && this.status === "evaluating_act") {
+			this.setStatus("idle")
+		}
 		if (resetChain) {
 			this.autonomousChainDepth = 0
 			this.recentChainHistory = []
@@ -937,22 +1130,30 @@ export class LocalAiOrchestratorCoordinator {
 
 	async notifyIdleModelSelectionChanged(nextSelectedModelId?: string): Promise<void> {
 		this.notifyStateChanged()
-		if (this.status !== "idle" || this.options.isSessionRunning()) {
+		if (this.status !== "idle" || this.options.isSessionRunning() || this.isIdleVramCleanupInFlight) {
 			return
 		}
+		this.isIdleVramCleanupInFlight = true
 		try {
 			const loaded = await this.probeLoadedGatewayModels()
-			if (loaded.length === 0) {
+			if (loaded.length === 0 || this.status !== "idle" || this.options.isSessionRunning()) {
 				return
 			}
 			// If the user switched away from the currently loaded model while idle, proactively release VRAM
 			// so neither Plan Mode nor the Orchestrator gets stuck behind a stale router child process.
-			const targetLower = nextSelectedModelId?.trim().toLowerCase()
+			const targetTrimmed = nextSelectedModelId?.trim() || undefined
+			const targetLower = targetTrimmed?.toLowerCase()
 			if (!targetLower || loaded.some((m) => m.toLowerCase() !== targetLower)) {
-				await this.freeGatewayVramAndWait(undefined, 12_000)
+				await this.freeGatewayVramAndWait(
+					targetTrimmed,
+					12_000,
+					() => this.status === "idle" && !this.options.isSessionRunning(),
+				)
 			}
 		} catch {
 			// Best-effort idle VRAM cleanup
+		} finally {
+			this.isIdleVramCleanupInFlight = false
 		}
 	}
 
@@ -992,12 +1193,14 @@ export class LocalAiOrchestratorCoordinator {
 		this.isEvaluatingPlan = false
 		this.lastEvaluatedActTs = 0
 		this.isEvaluatingAct = false
+		this.startedAt = undefined
 		this.persistedCards.clear()
 		this.setStatus("idle")
 		this.notifyStateChanged()
 	}
 
 	abortActiveEvaluation(): void {
+		this.evaluationGeneration += 1
 		this.cancelPendingAutonomousHandoff(false)
 		if (this.activeAbortController) {
 			try {
@@ -1007,6 +1210,7 @@ export class LocalAiOrchestratorCoordinator {
 		}
 		this.isEvaluatingPlan = false
 		this.isEvaluatingAct = false
+		this.startedAt = undefined
 		if (this.status !== "idle") {
 			this.setStatus("idle")
 		}
@@ -1057,19 +1261,49 @@ export class LocalAiOrchestratorCoordinator {
 
 		const disabledLower = new Set(Array.from(readLocalAiDisabledModels()).map((m) => m.toLowerCase()))
 		const pool = availablePool && availablePool.length > 0 ? availablePool : this.cachedAvailableModels
-		const poolLowerSet = pool.length > 0 ? new Set(pool.map((m) => m.toLowerCase())) : undefined
+		const poolByLower = pool.length > 0 ? new Map(pool.map((m) => [m.toLowerCase(), m])) : undefined
 
+		// 1. Preferred priority models matching pool, non-excluded exact/family, non-disabled
 		for (const candidate of ORCHESTRATOR_MODEL_PRIORITY) {
 			const lower = candidate.toLowerCase()
 			if (excludedExact.has(lower) || excludedFamilies.has(getModelFamilyPrefix(candidate))) {
 				continue
 			}
-			if (disabledLower.has(lower) || (poolLowerSet && !poolLowerSet.has(lower))) {
+			if (disabledLower.has(lower) || (poolByLower && !poolByLower.has(lower))) {
 				continue
 			}
-			return candidate
+			return poolByLower?.get(lower) ?? candidate
 		}
 
+		// 2. If a live pool is known, prefer another actually installed non-excluded model over a non-existent priority entry
+		if (poolByLower && pool.length > 0) {
+			for (const candidate of pool) {
+				const lower = candidate.toLowerCase()
+				if (
+					excludedExact.has(lower) ||
+					excludedFamilies.has(getModelFamilyPrefix(candidate)) ||
+					disabledLower.has(lower) ||
+					/\b(?:embed|embedding|rerank|whisper|tts)\b/i.test(lower)
+				) {
+					continue
+				}
+				return candidate
+			}
+			for (const candidate of ORCHESTRATOR_MODEL_PRIORITY) {
+				const lower = candidate.toLowerCase()
+				if (!excludedExact.has(lower) && !disabledLower.has(lower) && poolByLower.has(lower)) {
+					return poolByLower.get(lower)!
+				}
+			}
+			for (const candidate of pool) {
+				const lower = candidate.toLowerCase()
+				if (!excludedExact.has(lower) && !disabledLower.has(lower)) {
+					return candidate
+				}
+			}
+		}
+
+		// 3. Static fallbacks when no live pool is available
 		for (const candidate of ORCHESTRATOR_MODEL_PRIORITY) {
 			const lower = candidate.toLowerCase()
 			if (!excludedExact.has(lower) && !disabledLower.has(lower)) {
@@ -1110,14 +1344,14 @@ export class LocalAiOrchestratorCoordinator {
 		}
 		for (const m of messages) {
 			if (m.type === "say" && m.say === "task" && m.text?.trim()) {
-				const t = m.text.trim()
-				if (!this.isSyntheticOrInternalPrompt(t)) {
+				const t = stripOrchestratorEvaluationBlock(m.text.trim())
+				if (t && !this.isSyntheticOrInternalPrompt(t) && !this.isBareContinuationCommand(t)) {
 					this.initialUserPrompt = t
 					this.isCurrentTaskInformational = this.isDirectSimpleQuestion(t)
 				}
 			} else if (m.type === "say" && m.say === "user_feedback" && m.text?.trim()) {
-				const f = m.text.trim()
-				if (!this.isSyntheticOrInternalPrompt(f)) {
+				const f = stripOrchestratorEvaluationBlock(m.text.trim())
+				if (f && !this.isSyntheticOrInternalPrompt(f) && !this.isBareContinuationCommand(f)) {
 					this.recordPromptInHistory(f)
 					this.isCurrentTaskInformational = this.isDirectSimpleQuestion(f)
 				}
@@ -1158,7 +1392,7 @@ export class LocalAiOrchestratorCoordinator {
 			if (!cwd || !fs.existsSync(cwd)) {
 				return ""
 			}
-			const parts: string[] = [`Workspace: ${path.basename(cwd)}`]
+			const parts: string[] = [`Workspace: ${path.basename(cwd) || cwd}`]
 			try {
 				const entries = fs.readdirSync(cwd, { withFileTypes: true }).slice(0, 15)
 				parts.push(`Structure: ${entries.map((e) => (e.isDirectory() ? `${e.name}/` : e.name)).join(", ")}`)
@@ -1166,6 +1400,7 @@ export class LocalAiOrchestratorCoordinator {
 			try {
 				const { stdout } = await execFileAsync("git", ["-C", cwd, "status", "--short", "--branch"], {
 					timeout: 1000,
+					windowsHide: true,
 				})
 				if (stdout.trim()) {
 					parts.push(`Git Status:\n${stdout.trim().slice(0, 500)}`)
@@ -1177,6 +1412,10 @@ export class LocalAiOrchestratorCoordinator {
 		}
 	}
 
+	private isBareContinuationCommand(prompt: string): boolean {
+		return /^(resume|continua|continue|vai avanti|prosegui|go ahead|proceed|ok|vai)$/i.test(prompt.trim())
+	}
+
 	private isDirectSimpleQuestion(prompt: string): boolean {
 		const trimmed = prompt.trim()
 		if (
@@ -1185,10 +1424,10 @@ export class LocalAiOrchestratorCoordinator {
 		) {
 			return false
 		}
-		const lower = trimmed.toLowerCase()
-		if (/^(resume|continua|continue|vai avanti|prosegui|go ahead|proceed|ok|vai)$/i.test(lower)) {
-			return true
+		if (this.isBareContinuationCommand(trimmed)) {
+			return false
 		}
+		const lower = trimmed.toLowerCase()
 		if (trimmed.split(/\s+/).length > 15) {
 			return false
 		}
@@ -1210,9 +1449,23 @@ export class LocalAiOrchestratorCoordinator {
 			return resolvedPrompt
 		}
 
+		// If a manual user prompt arrives while an autonomous next-task handoff delay is pending,
+		// cancel the pending handoff so the user's manual prompt takes priority cleanly.
+		if (this.isHandoffInProgress && trimmed !== this.lastLaunchedAutonomousPrompt) {
+			this.cancelPendingAutonomousHandoff(true)
+		}
+
+		// Bare continuation commands ("resume", "continua", "prosegui", "ok", "vai") should resume
+		// Plan Mode directly without forcing a VRAM swap or overwriting the active task context.
+		if (this.isBareContinuationCommand(trimmed)) {
+			this.planRevisionCount = 0
+			this.lastPlanTurnStartedAt = Date.now()
+			return resolvedPrompt
+		}
+
 		// Safety guard: if an Orchestrator evaluation is already running in flight, never start a second
 		// concurrent VRAM swap / LLM evaluation against the single-slot router (--models-max 1).
-		if (this.status !== "idle") {
+		if (this.status !== "idle" || this.isEvaluatingPlan || this.isEvaluatingAct) {
 			Logger.warn(
 				`[LocalAiOrchestrator] Skipping concurrent prompt evaluation because orchestrator status is '${this.status}'`,
 			)
@@ -1223,30 +1476,24 @@ export class LocalAiOrchestratorCoordinator {
 		this.recordPromptInHistory(trimmed)
 		this.planRevisionCount = 0
 
-		// Bare continuation commands ("resume", "continua", "prosegui") should resume Plan Mode directly
-		// without forcing an expensive VRAM model swap into the Supervisor model.
-		if (/^(resume|continua|continue|vai avanti|prosegui|go ahead|proceed)$/i.test(trimmed)) {
-			this.lastPlanTurnStartedAt = Date.now()
-			return resolvedPrompt
-		}
-
 		if (this.isDirectSimpleQuestion(trimmed)) {
 			this.isCurrentTaskInformational = true
 			this.lastPromptEvaluation = undefined
 			this.lastPlanTurnStartedAt = Date.now()
 			const directHint = [
 				"\n\n<orchestrator_evaluation>",
-				"Objective: Answer the user's question directly and extremely concisely (e.g., Yes/No or a brief status).",
-				"Directive: Do not generate a complex action plan or lengthy lists of individual files unless strictly necessary or requested by the user.",
+				"Objective: Answer directly and concisely.",
+				"Directive: No unsolicited plans or file lists.",
 				"</orchestrator_evaluation>",
 			].join("\n")
 			return `${resolvedPrompt}${directHint}`
 		}
 
 		this.isCurrentTaskInformational = false
+		const evalGen = this.evaluationGeneration
 		const effort: OrchestratorReasoningEffort = "low"
 		const opStartMs = Date.now()
-		const statusTs = opStartMs
+		const statusTs = this.allocateCardTs()
 		const traceLogs: string[] = []
 		const pushLog = (step: string) =>
 			traceLogs.push(`\`[${formatClock()}] (+${formatDuration(Date.now() - opStartMs)})\` ${step}`)
@@ -1255,58 +1502,67 @@ export class LocalAiOrchestratorCoordinator {
 		this.setStatus("evaluating_prompt", "Inspecting workspace...")
 
 		pushLog(`Intercepted user prompt (${trimmed.length} chars, ~${estimateTokens(trimmed)} tokens).`)
-		const [orchestratorModel, workspaceSnapshot] = await Promise.all([
-			this.resolveOrchestratorModelId(),
-			this.collectWorkspaceSnapshot(),
-		])
-		const { planModelId, actModelId } = this.getPlanAndActModelIds()
-		const pipelineLine = [
-			`**Pipeline:**`,
-			`  1. **Supervisor:** \`${orchestratorModel}\` *(Thinking: ${formatEffortLabel(effort)})*`,
-			`  2. **Plan:** \`${planModelId ?? "default"}\``,
-			`  3. **Act:** \`${actModelId ?? "default"}\``,
-		].join("\n")
-
-		if (workspaceSnapshot) {
-			pushLog(`Acquired workspace and Git snapshot (${workspaceSnapshot.length} chars).`)
-		}
-		pushLog(`Selected supervisor: **\`${orchestratorModel}\`** *(Thinking: ${formatEffortLabel(effort)})*.`)
-
-		const renderLive = (liveActivity: string, liveThinking?: string, liveOutput?: string) => {
-			this.emitInfoMessage(
-				statusTs,
-				buildLiveCardMarkdown({
-					title: "Prompt Analysis in Progress",
-					elapsedMs: Date.now() - opStartMs,
-					pipelineLine,
-					liveActivity,
-					traceLogs,
-					liveThinking,
-					liveOutput,
-				}),
-			)
-		}
-
-		renderLive("🔄 Initializing prompt and workspace context analysis...")
+		let planModelId: string | undefined
+		let actModelId: string | undefined
 
 		try {
+			const [orchestratorModel, workspaceSnapshot] = await Promise.all([
+				this.resolveOrchestratorModelId(),
+				this.collectWorkspaceSnapshot(),
+			])
+			if (!this.isEvaluationCurrent(evalGen)) {
+				return resolvedPrompt
+			}
+
+			;({ planModelId, actModelId } = this.getPlanAndActModelIds())
+			const pipelineLine = [
+				`**Pipeline:**`,
+				`  1. **Supervisor:** \`${orchestratorModel}\` *(Thinking: ${formatEffortLabel(effort)})*`,
+				`  2. **Plan:** \`${planModelId ?? "default"}\``,
+				`  3. **Act:** \`${actModelId ?? "default"}\``,
+			].join("\n")
+
+			if (workspaceSnapshot) {
+				pushLog(`Acquired workspace and Git snapshot (${workspaceSnapshot.length} chars).`)
+			}
+			pushLog(`Selected supervisor: **\`${orchestratorModel}\`** *(Thinking: ${formatEffortLabel(effort)})*.`)
+
+			const renderLive = (liveActivity: string, liveThinking?: string, liveOutput?: string) => {
+				if (!this.isEvaluationCurrent(evalGen)) {
+					return
+				}
+				this.emitInfoMessage(
+					statusTs,
+					buildLiveCardMarkdown({
+						title: "Prompt Analysis in Progress",
+						elapsedMs: Date.now() - opStartMs,
+						pipelineLine,
+						liveActivity,
+						traceLogs,
+						liveThinking,
+						liveOutput,
+					}),
+					"prompt",
+					false,
+				)
+			}
+
+			renderLive("🔄 Initializing prompt and workspace context analysis...")
+
 			const systemPrompt = [
-				"You are the supervisory AI Orchestrator in Cline.",
-				"Analyze the user's request and DIRECTLY generate an operational technical specification in JSON for Plan Mode.",
-				"GUIDELINES:",
-				"1. If the request is a simple question (e.g. 'do i need to push?', 'what does this function do?', 'can i commit?'), the objective must be to ANSWER DIRECTLY without turning it into complex plans.",
-				"2. The agent starts in PLAN MODE (read-only exploration and planning). NEVER instruct Plan Mode to install packages, download files, or execute mutating actions directly; those belong in the plan for Act Mode.",
-				"3. If the user mentions an example external tool like '(e.g., OWASP ZAP)', treat it as an example: instruct Plan Mode to check if it is installed with a single read-only check, and if not installed, plan a fallback using already-available local tools (e.g., Python scripts) instead of trying to install missing third-party software or package managers.",
-				"4. Maximum technical conciseness, no text outside the JSON:",
+				"Supervisory AI Orchestrator in Cline. Output ONLY valid JSON (no surrounding text) with a concise technical spec for Plan Mode:",
+				"- Simple questions (e.g. 'do I need to push?', 'what does X do?'): set objective to answer directly, not build a plan.",
+				"- Plan Mode is read-only: never instruct Plan Mode to edit files, install packages, or run mutating commands; put mutations in the plan for Act Mode.",
+				"- If an example external CLI tool is mentioned, instruct one read-only availability check and fall back to already-installed local tools if absent.",
 				"{",
 				'  "isClear": true,',
 				'  "qualityScore": 8,',
-				'  "objective": "Concise objective in 1 sentence",',
-				'  "technicalContext": "Essential context in 1 sentence",',
+				'  "objective": "1-sentence objective",',
+				'  "technicalContext": "1-sentence context",',
 				'  "requirements": ["Concise requirement"],',
 				'  "risksAndEdgeCases": [],',
-				'  "acceptanceCriteria": ["Provide a concise and direct answer or plan"],',
-				'  "planningGuidance": "In Plan Mode, perform only read-only checks to verify available tools/files, then present a concrete plan (using Python/local fallbacks if external CLI tools are absent)."',
+				'  "acceptanceCriteria": ["Concise criterion"],',
+				'  "planningGuidance": "Read-only checks to verify files/tools, then a concrete plan using available tools."',
 				"}",
 			].join("\n")
 
@@ -1327,16 +1583,25 @@ export class LocalAiOrchestratorCoordinator {
 				maxTokens: 2048,
 				reasoningEffort: effort,
 				phaseLabel: "Prompt",
+				evalGen,
 				pushLog,
 				onLiveUpdate: renderLive,
 			})
 
-			const parsed = extractFirstJsonObject(metrics.content) || extractFirstJsonObject(metrics.thinkingText)
+			if (!this.isEvaluationCurrent(evalGen)) {
+				return resolvedPrompt
+			}
+
+			const hasPromptSchema = (obj: Record<string, unknown>) => typeof obj.objective === "string"
+			const parsed =
+				extractFirstJsonObject(metrics.content, hasPromptSchema) ||
+				extractFirstJsonObject(metrics.thinkingText, hasPromptSchema)
 			let evaluation: OrchestratorPromptEvaluation
 
 			if (
 				parsed &&
 				typeof parsed.objective === "string" &&
+				parsed.objective.trim().length > 0 &&
 				parsed.objective.trim().toLowerCase() !== trimmed.toLowerCase()
 			) {
 				const parsedReqs = Array.isArray(parsed.requirements)
@@ -1353,11 +1618,8 @@ export class LocalAiOrchestratorCoordinator {
 					: []
 
 				evaluation = {
-					isClear: typeof parsed.isClear === "boolean" ? parsed.isClear : true,
-					qualityScore:
-						typeof parsed.qualityScore === "number" && Number.isFinite(parsed.qualityScore)
-							? Math.max(1, Math.min(10, Math.round(parsed.qualityScore)))
-							: 8,
+					isClear: parseBooleanField(parsed.isClear) ?? true,
+					qualityScore: parseScoreField(parsed.qualityScore) ?? 8,
 					objective: parsed.objective.trim(),
 					technicalContext:
 						typeof parsed.technicalContext === "string" && parsed.technicalContext.trim()
@@ -1430,6 +1692,7 @@ export class LocalAiOrchestratorCoordinator {
 				]
 					.filter(Boolean)
 					.join("\n\n"),
+				"prompt",
 			)
 
 			sendWindowsNotification(
@@ -1444,9 +1707,6 @@ export class LocalAiOrchestratorCoordinator {
 				evaluation.requirements.length > 0
 					? "Key Requirements:\n" + evaluation.requirements.map((r, idx) => `${idx + 1}. ${r}`).join("\n")
 					: "",
-				"PLAN MODE & ANTI-LOOP RULES: You are currently in PLAN MODE (read-only). Do NOT install packages, download executables, or modify files in Plan Mode. If an example CLI tool (e.g. zaproxy, chocolatey, docker) is not installed, do NOT retry installing it or guess download URLs — immediately design your plan around tools already available in the environment (such as Python `requests`/`ssl`) and present your plan.",
-				"CRITICAL SAFETY RULES: NEVER propose or execute destructive operations (`rm -rf` / `Remove-Item -Recurse` on `.`, `..`, `/`, drives, project roots, `.git`, `models/`, `auth_config.json`, `ChatStudio/data`, or `Cline-Kiosk/data`; `git reset --hard`; `git clean -f`; `git push --force`; disk wipes; killing system/AI servers). Always use narrow, reversible edits.",
-				"IMPORTANT: If the user asked a concise question (e.g. yes/no, git push status, clarification), answer directly and concisely without unsolicited file dumps or bloated step-by-step plans.",
 				"</orchestrator_evaluation>",
 			]
 				.filter(Boolean)
@@ -1455,6 +1715,9 @@ export class LocalAiOrchestratorCoordinator {
 			this.lastPlanTurnStartedAt = Date.now()
 			return `${resolvedPrompt}${orchestratorNotesBlock}`
 		} catch (error) {
+			if (!this.isEvaluationCurrent(evalGen)) {
+				return resolvedPrompt
+			}
 			const totalMs = Date.now() - opStartMs
 			const errMsg = error instanceof Error ? error.message : String(error)
 			Logger.warn("[LocalAiOrchestrator] Prompt evaluation skipped/failed, proceeding with original prompt:", error)
@@ -1463,19 +1726,30 @@ export class LocalAiOrchestratorCoordinator {
 				[
 					`## 🛡️ Supervisor Evaluation`,
 					`> ⚠️ **Preliminary analysis skipped** *(fast fallback in ${formatDuration(totalMs)}: ${errMsg})*`,
-					`▶️ *Forwarding prompt directly to Plan Mode (\`${planModelId ?? "default"}\`)...*`,
+					`▶️ *Forwarding prompt directly to Plan Mode (\`${planModelId ?? this.getPlanAndActModelIds().planModelId ?? "default"}\`)...*`,
 				].join("\n\n"),
+				"prompt",
 			)
 			this.lastPlanTurnStartedAt = Date.now()
 			return resolvedPrompt
 		} finally {
-			this.startedAt = undefined
-			this.setStatus("idle")
+			if (this.evaluationGeneration === evalGen) {
+				this.startedAt = undefined
+				this.setStatus("idle")
+			}
 		}
 	}
 
 	async handleTurnCompleted(): Promise<void> {
 		this.persistCardsToDisk()
+		const messages = this.options.getClineMessages()
+		const tail = this.getLastNonInfoMessage(messages)
+		const turnEndedInError =
+			this.options.getTurnPhase?.() === "error" ||
+			Boolean((tail?.type === "say" && tail.say === "error") || (tail?.type === "ask" && tail.ask === "api_req_failed"))
+		if (turnEndedInError) {
+			return
+		}
 		this.resetRetryWatchdogState()
 		if (!this.enabled) {
 			return
@@ -1499,17 +1773,34 @@ export class LocalAiOrchestratorCoordinator {
 		}
 		const fallback =
 			options[0] ?? "Proceed autonomously with the best option based on the context; do not ask further questions."
+
+		// Never launch a concurrent VRAM swap if another Supervisor evaluation is already running
+		if (this.status !== "idle" || this.isEvaluatingPlan || this.isEvaluatingAct) {
+			return this.makeAnswerSafe(fallback, options)
+		}
+
+		this.hydratePromptHistoryFromMessages(this.options.getClineMessages())
+
+		const evalGen = this.evaluationGeneration
 		const opStartMs = Date.now()
-		const prevStatus = this.status
+		const cardTs = this.allocateCardTs()
+		const isPlanMode = this.options.getCurrentMode() === "plan"
+		const cardPhase: PersistedOrchestratorCard["phase"] = isPlanMode ? "plan" : "act"
+		const phaseLabel: "Plan" | "Act" = isPlanMode ? "Plan" : "Act"
+		this.startedAt = opStartMs
+
 		try {
 			const orchestratorModel = await this.resolveOrchestratorModelId()
+			if (!this.isEvaluationCurrent(evalGen)) {
+				return undefined
+			}
+
 			const optionsBlock = options.length ? `\nOPTIONS:\n${options.map((o, i) => `${i + 1}. ${o}`).join("\n")}` : ""
 			const systemPrompt = [
-				"You are an autonomous AI Supervisor. The coding agent asked a question that a human would normally answer, but the user is away and the work must continue without stopping.",
-				"Choose the single best decision based on the task context and technical correctness. Never answer with a question or ask for more input.",
-				"SAFETY: NEVER choose or propose a destructive option (deleting/resetting broad locations, rm -rf, git reset --hard, git clean, force push, dropping data, formatting, killing processes, touching .git, models or secrets). Always prefer the safest, most conservative, reversible option.",
-				"If OPTIONS are provided, answer with the exact text of the best option. Otherwise answer with one short, concrete, actionable instruction (max 2 sentences).",
-				'Respond EXCLUSIVELY with valid JSON: {"answer": "<chosen option text or instruction>", "reason": "<one short sentence>"}',
+				"Autonomous AI Supervisor. The user is away; decide for the coding agent so work continues. Never ask questions back.",
+				"SAFETY: Never pick or propose destructive actions (broad deletes, rm -rf, git reset --hard, git clean, force push, dropping data, formatting, killing system/AI processes, touching .git/models/secrets). Prefer the safest reversible option.",
+				"If OPTIONS are given, return the exact text of the best option; otherwise give one concrete instruction (max 2 sentences).",
+				'Respond ONLY with valid JSON: {"answer": "<exact option or instruction>", "reason": "<1 short sentence>"}',
 			].join("\n")
 			const userPrompt = [
 				this.getEffectivePromptContextForAudit(),
@@ -1523,16 +1814,34 @@ export class LocalAiOrchestratorCoordinator {
 				userPrompt,
 				maxTokens: 1024,
 				reasoningEffort: "low",
-				phaseLabel: "Act",
+				phaseLabel,
+				evalGen,
 				pushLog: () => {},
 				onLiveUpdate: () => {},
 			})
-			const parsed = extractFirstJsonObject(metrics.content) || extractFirstJsonObject(metrics.thinkingText)
-			const answer = typeof parsed?.answer === "string" ? parsed.answer.trim() : ""
+
+			if (!this.isEvaluationCurrent(evalGen)) {
+				return undefined
+			}
+
+			const hasAnswerSchema = (obj: Record<string, unknown>) => typeof obj.answer === "string"
+			const parsed =
+				extractFirstJsonObject(metrics.content, hasAnswerSchema) ||
+				extractFirstJsonObject(metrics.thinkingText, hasAnswerSchema)
+			let answer = typeof parsed?.answer === "string" ? parsed.answer.trim() : ""
 			const reason = typeof parsed?.reason === "string" ? parsed.reason.trim() : ""
+
+			// Map numeric option selections (e.g. "1", "2") back to the actual option text
+			if (options.length > 0 && /^\d+$/.test(answer)) {
+				const idx = Number(answer) - 1
+				if (idx >= 0 && idx < options.length) {
+					answer = options[idx]
+				}
+			}
+
 			const finalAnswer = this.makeAnswerSafe(answer || fallback, options)
 			this.emitInfoMessage(
-				opStartMs,
+				cardTs,
 				[
 					`## 🛡️ AI Supervisor — Autonomous Decision • \`${formatDuration(Date.now() - opStartMs)}\``,
 					`> **Question:** ${question.replace(/\n/g, " ").slice(0, 300)}`,
@@ -1541,13 +1850,20 @@ export class LocalAiOrchestratorCoordinator {
 				]
 					.filter(Boolean)
 					.join("\n\n"),
+				cardPhase,
 			)
 			return finalAnswer
 		} catch (error) {
+			if (!this.isEvaluationCurrent(evalGen)) {
+				return undefined
+			}
 			Logger.warn("[LocalAiOrchestrator] Autonomous question decision failed, using fallback:", error)
 			return this.makeAnswerSafe(fallback, options)
 		} finally {
-			this.setStatus(prevStatus === "idle" ? "idle" : prevStatus)
+			if (this.evaluationGeneration === evalGen) {
+				this.startedAt = undefined
+				this.setStatus("idle")
+			}
 		}
 	}
 
@@ -1563,14 +1879,47 @@ export class LocalAiOrchestratorCoordinator {
 		)
 	}
 
+	private getLastNonInfoMessage(messages: ClineMessage[]): ClineMessage | undefined {
+		for (let i = messages.length - 1; i >= 0; i--) {
+			const msg = messages[i]
+			if (msg.type === "say" && msg.say === "info") {
+				continue
+			}
+			return msg
+		}
+		return undefined
+	}
+
 	private isWaitingOnBlockingUserAsk(tailMessage?: ClineMessage): boolean {
 		return Boolean(tailMessage?.type === "ask" && tailMessage.ask && USER_BLOCKING_ASKS.has(tailMessage.ask))
+	}
+
+	private isTurnBlockedOrErrored(messages: ClineMessage[]): boolean {
+		if (this.options.getTurnPhase?.() === "error") {
+			return true
+		}
+		const tail = this.getLastNonInfoMessage(messages)
+		if (!tail) {
+			return false
+		}
+		if (tail.partial) {
+			return true
+		}
+		if (this.isWaitingOnBlockingUserAsk(tail)) {
+			return true
+		}
+		if (tail.type === "say" && tail.say === "error") {
+			return true
+		}
+		return false
 	}
 
 	async handleActTurnCompleted(): Promise<void> {
 		if (
 			!this.enabled ||
+			this.status !== "idle" ||
 			this.isEvaluatingAct ||
+			this.isEvaluatingPlan ||
 			this.isHandoffInProgress ||
 			this.options.getCurrentMode() !== "act" ||
 			this.options.isSessionRunning()
@@ -1579,7 +1928,7 @@ export class LocalAiOrchestratorCoordinator {
 		}
 
 		const messages = this.options.getClineMessages()
-		if (messages.length === 0 || this.isWaitingOnBlockingUserAsk(messages[messages.length - 1])) {
+		if (messages.length === 0 || this.isTurnBlockedOrErrored(messages)) {
 			return
 		}
 
@@ -1588,11 +1937,13 @@ export class LocalAiOrchestratorCoordinator {
 			return
 		}
 
+		const prevEvaluatedActTs = this.lastEvaluatedActTs
 		this.lastEvaluatedActTs = actTurn.latestTs
 		this.isEvaluatingAct = true
+		const evalGen = this.evaluationGeneration
 		const effort: OrchestratorReasoningEffort = "low"
 		const opStartMs = Date.now()
-		const statusTs = opStartMs
+		const statusTs = this.allocateCardTs()
 		const sourceSessionId = this.options.getSessionId()
 		this.startedAt = opStartMs
 		this.setStatus("evaluating_act", "Verifying Act...")
@@ -1602,42 +1953,66 @@ export class LocalAiOrchestratorCoordinator {
 		const pushLog = (step: string) =>
 			traceLogs.push(`\`[${formatClock()}] (+${formatDuration(Date.now() - opStartMs)})\` ${step}`)
 
-		const orchestratorModel = await this.resolveOrchestratorModelId()
-		const { planModelId, actModelId } = this.getPlanAndActModelIds()
-		this.hydratePromptHistoryFromMessages(messages)
-		const pipelineLine = [
-			`**Pipeline:**`,
-			`  1. **Act:** \`${actModelId ?? "default"}\``,
-			`  2. **Supervisor:** \`${orchestratorModel}\` *(Thinking: ${formatEffortLabel(effort)})*`,
-			`  3. **Plan:** \`${planModelId ?? "default"}\``,
-		].join("\n")
-
-		pushLog(
-			`Received **Act Mode** output from \`${actModelId ?? "default"}\` (${actText.length} chars, ~${estimateTokens(actText)} tok). Starting verification.`,
-		)
-
-		const renderLive = (liveActivity: string, liveThinking?: string, liveOutput?: string) => {
-			this.emitInfoMessage(
-				statusTs,
-				buildLiveCardMarkdown({
-					title: "Act Work Verification in Progress",
-					elapsedMs: Date.now() - opStartMs,
-					pipelineLine,
-					liveActivity,
-					traceLogs,
-					liveThinking,
-					liveOutput,
-				}),
-			)
+		const rollbackActTsIfUnreset = () => {
+			if (this.lastEvaluatedActTs === actTurn.latestTs) {
+				this.lastEvaluatedActTs = prevEvaluatedActTs
+			}
 		}
-
-		renderLive("🔄 Verifying work performed in Act Mode and analyzing next steps...")
 
 		let pendingHandoff: PendingAutonomousHandoff | undefined
 
 		try {
-			const { review, metrics } = await this.evaluateActWithLlm(orchestratorModel, actText, effort, pushLog, renderLive)
-			if (!this.enabled) {
+			const orchestratorModel = await this.resolveOrchestratorModelId()
+			if (!this.isEvaluationCurrent(evalGen)) {
+				rollbackActTsIfUnreset()
+				return
+			}
+
+			const { planModelId, actModelId } = this.getPlanAndActModelIds()
+			this.hydratePromptHistoryFromMessages(messages)
+			const pipelineLine = [
+				`**Pipeline:**`,
+				`  1. **Act:** \`${actModelId ?? "default"}\``,
+				`  2. **Supervisor:** \`${orchestratorModel}\` *(Thinking: ${formatEffortLabel(effort)})*`,
+				`  3. **Plan:** \`${planModelId ?? "default"}\``,
+			].join("\n")
+
+			pushLog(
+				`Received **Act Mode** output from \`${actModelId ?? "default"}\` (${actText.length} chars, ~${estimateTokens(actText)} tok). Starting verification.`,
+			)
+
+			const renderLive = (liveActivity: string, liveThinking?: string, liveOutput?: string) => {
+				if (!this.isEvaluationCurrent(evalGen)) {
+					return
+				}
+				this.emitInfoMessage(
+					statusTs,
+					buildLiveCardMarkdown({
+						title: "Act Work Verification in Progress",
+						elapsedMs: Date.now() - opStartMs,
+						pipelineLine,
+						liveActivity,
+						traceLogs,
+						liveThinking,
+						liveOutput,
+					}),
+					"act",
+					false,
+				)
+			}
+
+			renderLive("🔄 Verifying work performed in Act Mode and analyzing next steps...")
+
+			const { review, metrics } = await this.evaluateActWithLlm(
+				orchestratorModel,
+				actText,
+				effort,
+				evalGen,
+				pushLog,
+				renderLive,
+			)
+			if (!this.isEvaluationCurrent(evalGen)) {
+				rollbackActTsIfUnreset()
 				return
 			}
 
@@ -1708,6 +2083,7 @@ export class LocalAiOrchestratorCoordinator {
 				]
 					.filter(Boolean)
 					.join("\n\n"),
+				"act",
 			)
 
 			sendWindowsNotification(
@@ -1726,7 +2102,8 @@ export class LocalAiOrchestratorCoordinator {
 				}
 			}
 		} catch (error) {
-			if ((error as Error)?.name === "AbortError") {
+			if (!this.isEvaluationCurrent(evalGen) || (error as Error)?.name === "AbortError") {
+				rollbackActTsIfUnreset()
 				return
 			}
 			const errMsg = error instanceof Error ? error.message : String(error)
@@ -1738,14 +2115,17 @@ export class LocalAiOrchestratorCoordinator {
 					`> ⚠️ **Error during Act Mode verification:** \`${errMsg}\``,
 					`**Operation Log:**\n${traceLogs.map((l) => `- ${l}`).join("\n")}`,
 				].join("\n\n"),
+				"act",
 			)
 		} finally {
-			this.isEvaluatingAct = false
-			this.startedAt = undefined
-			this.setStatus("idle")
+			if (this.evaluationGeneration === evalGen) {
+				this.isEvaluatingAct = false
+				this.startedAt = undefined
+				this.setStatus("idle")
+			}
 		}
 
-		if (pendingHandoff && this.enabled && this.options.startNextAutonomousTask) {
+		if (pendingHandoff && this.isEvaluationCurrent(evalGen) && this.options.startNextAutonomousTask) {
 			await this.launchNextAutonomousTask(pendingHandoff)
 		}
 	}
@@ -1777,7 +2157,9 @@ export class LocalAiOrchestratorCoordinator {
 			if (this.autoChainDelayMs > 0) {
 				this.setStatus("evaluating_act", `Next task #${this.autonomousChainDepth + 1}...`)
 				const completedDelay = await this.waitForHandoffDelay(this.autoChainDelayMs, myGen)
-				this.setStatus("idle")
+				if (this.handoffGeneration === myGen && this.status === "evaluating_act" && !this.isEvaluatingAct) {
+					this.setStatus("idle")
+				}
 				if (!completedDelay) {
 					Logger.log("[LocalAiOrchestrator] Autonomous next-task handoff cancelled before launch")
 					return
@@ -1789,9 +2171,9 @@ export class LocalAiOrchestratorCoordinator {
 				return
 			}
 
-			if (this.options.isSessionRunning()) {
+			if (this.options.isSessionRunning() || this.status !== "idle") {
 				Logger.log(
-					"[LocalAiOrchestrator] Skipping autonomous next-task handoff because a session turn is already running",
+					"[LocalAiOrchestrator] Skipping autonomous next-task handoff because a session turn or evaluation is already running",
 				)
 				return
 			}
@@ -1803,6 +2185,10 @@ export class LocalAiOrchestratorCoordinator {
 				)
 				return
 			}
+
+			const prevChainDepth = this.autonomousChainDepth
+			const prevChainHistory = [...this.recentChainHistory]
+			const prevLaunchedPrompt = this.lastLaunchedAutonomousPrompt
 
 			this.autonomousChainDepth += 1
 			this.recentChainHistory.push({
@@ -1828,13 +2214,20 @@ export class LocalAiOrchestratorCoordinator {
 			try {
 				await startNextTask(handoff.nextTaskPrompt)
 			} catch (error) {
+				// Roll back chain metadata because the next autonomous task never started
+				this.autonomousChainDepth = prevChainDepth
+				this.recentChainHistory = prevChainHistory
+				this.lastLaunchedAutonomousPrompt = prevLaunchedPrompt
+				this.notifyStateChanged()
+
 				const errMsg = error instanceof Error ? error.message : String(error)
 				Logger.error("[LocalAiOrchestrator] Failed to autonomously launch next Plan Mode task:", error)
 				this.emitInfoMessage(
-					Date.now(),
+					this.allocateCardTs(),
 					[`## 🛡️ Supervisor Evaluation`, `> ⚠️ **Failed to launch next autonomous Plan Mode task:** \`${errMsg}\``].join(
 						"\n\n",
 					),
+					"act",
 				)
 			} finally {
 				this.preserveChainOnNextReset = false
@@ -1848,27 +2241,25 @@ export class LocalAiOrchestratorCoordinator {
 		orchestratorModel: string,
 		actText: string,
 		effort: OrchestratorReasoningEffort,
+		evalGen: number,
 		pushLog: (step: string) => void,
 		onLiveUpdate: (activity: string, thinking?: string, partialContent?: string) => void,
 	): Promise<{ review: OrchestratorActReview; metrics: LlmCallMetrics }> {
 		const systemPrompt = [
-			"You are the supervisory AI Orchestrator in Cline.",
-			"Check whether the work performed in Act Mode meets the objectives of the user's request.",
+			"Supervisory AI Orchestrator in Cline. Audit whether Act Mode satisfied the user's request.",
 			"RULES:",
-			"1. Write ALL fields (summary, verifiedPoints, issuesOrPending, proposedNextAction) in concise, clear English.",
-			"2. 'summary' must concisely state what was actually accomplished in this task (mentioning concrete files, commands, or outcomes).",
-			"3. 'proposedNextAction' will be used to automatically start the next Plan Mode task while the Orchestrator remains active:",
-			"   - If 'completed' is false or 'issuesOrPending' is non-empty, 'proposedNextAction' MUST directly address the missing/failing items.",
-			"   - If 'completed' is true, 'proposedNextAction' MUST propose the highest-value concrete next engineering step (e.g., end-to-end verification, automated tests, edge-case hardening, Windows/path/error handling, performance/cleanup, or the next logical milestone) without repeating already-completed work from RECENT AUTONOMOUS CHAIN HISTORY.",
-			"   - Never leave 'proposedNextAction' empty or write 'None'.",
-			"4. Respond EXCLUSIVELY with valid JSON (no text outside the JSON):",
+			"1. Write all fields in concise English. 'summary' states concrete files, commands, or outcomes.",
+			"2. 'proposedNextAction' starts the next Plan Mode task and must never be empty or 'None':",
+			"   - If 'completed' is false or 'issuesOrPending' is non-empty, address the missing/failing items.",
+			"   - Otherwise propose the highest-value concrete next engineering step (e.g. verification, tests, edge cases, cleanup) without repeating RECENT AUTONOMOUS CHAIN HISTORY.",
+			"3. Output ONLY valid JSON:",
 			"{",
 			'  "completed": true,',
 			'  "score": 9,',
-			'  "summary": "Clear, concise English summary of what was accomplished in Act Mode",',
+			'  "summary": "Concise summary of accomplished work",',
 			'  "verifiedPoints": ["Verified point"],',
 			'  "issuesOrPending": [],',
-			'  "proposedNextAction": "Concrete, actionable next engineering step for the upcoming Plan Mode task"',
+			'  "proposedNextAction": "Concrete next step for Plan Mode"',
 			"}",
 		].join("\n")
 
@@ -1897,21 +2288,24 @@ export class LocalAiOrchestratorCoordinator {
 			maxTokens: 2048,
 			reasoningEffort: effort,
 			phaseLabel: "Act",
+			evalGen,
 			pushLog,
 			onLiveUpdate,
 		})
 
-		const parsed = extractFirstJsonObject(metrics.content) || extractFirstJsonObject(metrics.thinkingText)
+		const hasActSchema = (obj: Record<string, unknown>) =>
+			"completed" in obj || "summary" in obj || "proposedNextAction" in obj
+		const parsed =
+			extractFirstJsonObject(metrics.content, hasActSchema) || extractFirstJsonObject(metrics.thinkingText, hasActSchema)
+
 		if (!parsed) {
 			const cleanedText = (stripThinkingBlocks(metrics.content) || metrics.thinkingText || "").trim()
-			const partialCompletedMatch = /"completed"\s*:\s*(true|false)/i.exec(cleanedText)
+			const partialCompletedMatch = /"completed"\s*:\s*"?(true|false)"?/i.exec(cleanedText)
 			const partialCompleted = partialCompletedMatch ? partialCompletedMatch[1].toLowerCase() === "true" : true
-			const partialSummaryMatch = /"summary"\s*:\s*"((?:[^"\\]|\\.)*)/i.exec(cleanedText)
-			const extractedSummary = partialSummaryMatch
-				? partialSummaryMatch[1].replace(/\\"/g, '"').replace(/\\n/g, " ").trim()
-				: cleanedText.startsWith("{")
-					? ""
-					: cleanedText.slice(0, 320)
+			const extractedSummary =
+				extractPartialJsonStringField(cleanedText, "summary") ||
+				(cleanedText.startsWith("{") || cleanedText.startsWith("```") ? "" : cleanedText.slice(0, 320))
+			const extractedProposed = extractPartialJsonStringField(cleanedText, "proposedNextAction")
 			return {
 				review: {
 					completed: partialCompleted,
@@ -1923,25 +2317,22 @@ export class LocalAiOrchestratorCoordinator {
 							: "Previous Act Mode step was incomplete or interrupted."),
 					verifiedPoints: partialCompleted ? ["Work completed in Act Mode"] : [],
 					issuesOrPending: partialCompleted ? [] : ["Previous Act Mode step did not complete cleanly."],
-					proposedNextAction: partialCompleted
-						? "Verify the changes end-to-end, check edge cases, and add or expand test coverage in Plan Mode."
-						: "Inspect the workspace state and complete the unfinished changes from the previous task.",
+					proposedNextAction: !isDegenerateProposedAction(extractedProposed)
+						? extractedProposed
+						: partialCompleted
+							? "Verify the changes end-to-end, check edge cases, and add or expand test coverage in Plan Mode."
+							: "Inspect the workspace state and complete the unfinished changes from the previous task.",
 				},
 				metrics,
 			}
 		}
 
-		const completed = Boolean(parsed.completed)
+		const completed = parseBooleanField(parsed.completed) ?? true
 		const rawProposed = typeof parsed.proposedNextAction === "string" ? parsed.proposedNextAction.trim() : ""
 		return {
 			review: {
 				completed,
-				score:
-					typeof parsed.score === "number" && Number.isFinite(parsed.score)
-						? Math.max(1, Math.min(10, Math.round(parsed.score)))
-						: completed
-							? 8
-							: 5,
+				score: parseScoreField(parsed.score) ?? (completed ? 8 : 5),
 				summary:
 					typeof parsed.summary === "string" && parsed.summary.trim()
 						? parsed.summary.trim()
@@ -1967,7 +2358,9 @@ export class LocalAiOrchestratorCoordinator {
 	async handlePlanTurnCompleted(): Promise<void> {
 		if (
 			!this.enabled ||
+			this.status !== "idle" ||
 			this.isEvaluatingPlan ||
+			this.isEvaluatingAct ||
 			this.isHandoffInProgress ||
 			this.options.getCurrentMode() !== "plan" ||
 			this.options.isSessionRunning()
@@ -1976,7 +2369,7 @@ export class LocalAiOrchestratorCoordinator {
 		}
 
 		const messages = this.options.getClineMessages()
-		if (messages.length === 0 || this.isWaitingOnBlockingUserAsk(messages[messages.length - 1])) {
+		if (messages.length === 0 || this.isTurnBlockedOrErrored(messages)) {
 			return
 		}
 
@@ -1985,11 +2378,13 @@ export class LocalAiOrchestratorCoordinator {
 			return
 		}
 
+		const prevEvaluatedPlanTs = this.lastEvaluatedPlanTs
 		this.lastEvaluatedPlanTs = planTurn.latestTs
 		this.isEvaluatingPlan = true
+		const evalGen = this.evaluationGeneration
 		const effort: OrchestratorReasoningEffort = "low"
 		const opStartMs = Date.now()
-		const statusTs = opStartMs
+		const statusTs = this.allocateCardTs()
 		this.startedAt = opStartMs
 		this.setStatus("evaluating_plan", "Auditing Plan...")
 
@@ -2002,49 +2397,71 @@ export class LocalAiOrchestratorCoordinator {
 		const pushLog = (step: string) =>
 			traceLogs.push(`\`[${formatClock()}] (+${formatDuration(Date.now() - opStartMs)})\` ${step}`)
 
-		const orchestratorModel = await this.resolveOrchestratorModelId()
-		const { planModelId, actModelId } = this.getPlanAndActModelIds()
-		this.hydratePromptHistoryFromMessages(messages)
-
-		const pipelineLine = [
-			`**Pipeline:**`,
-			`  1. **Plan:** \`${planModelId ?? "default"}\``,
-			`  2. **Supervisor:** \`${orchestratorModel}\` *(Thinking: ${formatEffortLabel(effort)})*`,
-			`  3. **Act:** \`${actModelId ?? "default"}\``,
-		].join("\n")
-		const metaLine = `**Plan Size:** \`${planChars} chars\` (\`~${planTokens} tok\`)${planDurationMs ? ` • **Plan Time:** \`${formatDuration(planDurationMs)}\`` : ""}`
-
-		pushLog(`Received Plan from \`${planModelId ?? "default"}\` (${planChars} chars, ~${planTokens} tok). Starting audit.`)
-
-		const renderLive = (liveActivity: string, liveThinking?: string, liveOutput?: string) => {
-			this.emitInfoMessage(
-				statusTs,
-				buildLiveCardMarkdown({
-					title: "Plan Audit in Progress",
-					elapsedMs: Date.now() - opStartMs,
-					pipelineLine,
-					metaLine,
-					liveActivity,
-					traceLogs,
-					liveThinking,
-					liveOutput,
-				}),
-			)
+		const rollbackPlanTsIfUnreset = () => {
+			if (this.lastEvaluatedPlanTs === planTurn.latestTs) {
+				this.lastEvaluatedPlanTs = prevEvaluatedPlanTs
+			}
 		}
 
-		renderLive("🔄 Evaluating Plan coherence, completeness, and safety...")
+		let pendingAction: PendingPlanAction | undefined
 
 		try {
-			const evaluated = await this.evaluatePlanWithLlm(orchestratorModel, planText, effort, pushLog, renderLive)
+			const orchestratorModel = await this.resolveOrchestratorModelId()
+			if (!this.isEvaluationCurrent(evalGen)) {
+				rollbackPlanTsIfUnreset()
+				return
+			}
+
+			const { planModelId, actModelId } = this.getPlanAndActModelIds()
+			this.hydratePromptHistoryFromMessages(messages)
+
+			const pipelineLine = [
+				`**Pipeline:**`,
+				`  1. **Plan:** \`${planModelId ?? "default"}\``,
+				`  2. **Supervisor:** \`${orchestratorModel}\` *(Thinking: ${formatEffortLabel(effort)})*`,
+				`  3. **Act:** \`${actModelId ?? "default"}\``,
+			].join("\n")
+			const metaLine = `**Plan Size:** \`${planChars} chars\` (\`~${planTokens} tok\`)${planDurationMs ? ` • **Plan Time:** \`${formatDuration(planDurationMs)}\`` : ""}`
+
+			pushLog(
+				`Received Plan from \`${planModelId ?? "default"}\` (${planChars} chars, ~${planTokens} tok). Starting audit.`,
+			)
+
+			const renderLive = (liveActivity: string, liveThinking?: string, liveOutput?: string) => {
+				if (!this.isEvaluationCurrent(evalGen)) {
+					return
+				}
+				this.emitInfoMessage(
+					statusTs,
+					buildLiveCardMarkdown({
+						title: "Plan Audit in Progress",
+						elapsedMs: Date.now() - opStartMs,
+						pipelineLine,
+						metaLine,
+						liveActivity,
+						traceLogs,
+						liveThinking,
+						liveOutput,
+					}),
+					"plan",
+					false,
+				)
+			}
+
+			renderLive("🔄 Evaluating Plan coherence, completeness, and safety...")
+
+			const evaluated = await this.evaluatePlanWithLlm(orchestratorModel, planText, effort, evalGen, pushLog, renderLive)
+			if (!this.isEvaluationCurrent(evalGen)) {
+				rollbackPlanTsIfUnreset()
+				return
+			}
+
 			const metrics = evaluated.metrics
 			const decision = applyPlanSafetyGuard(evaluated.decision, planText)
 			if (decision !== evaluated.decision) {
 				pushLog(
 					`SAFETY GUARD: destructive operation detected in the plan — verdict overridden (score ${decision.score}/10).`,
 				)
-			}
-			if (!this.enabled) {
-				return
 			}
 
 			const telemetrySummary = formatTelemetryBar(
@@ -2054,14 +2471,13 @@ export class LocalAiOrchestratorCoordinator {
 				planDurationMs ? `**Plan Time:** \`${formatDuration(planDurationMs)}\`` : undefined,
 			)
 			const strengthsBullets = decision.strengths.length > 0 ? decision.strengths.map((s) => `- ✅ ${s}`).join("\n") : ""
+			const explicitlyRequestsActSwitch = /\bswitch to act mode\b/i.test(planText)
+			const shouldTriggerAct =
+				explicitlyRequestsActSwitch ||
+				(!this.isCurrentTaskInformational && (this.autonomousChainDepth > 0 || decision.requiresActExecution !== false))
 
 			if (decision.valid) {
 				this.planRevisionCount = 0
-				const explicitlyRequestsActSwitch = /\bswitch to act mode\b/i.test(planText)
-				const shouldTriggerAct =
-					this.autonomousChainDepth > 0 ||
-					explicitlyRequestsActSwitch ||
-					(!this.isCurrentTaskInformational && decision.requiresActExecution !== false)
 
 				if (!shouldTriggerAct) {
 					this.setLastEvaluation({
@@ -2093,6 +2509,7 @@ export class LocalAiOrchestratorCoordinator {
 						]
 							.filter(Boolean)
 							.join("\n\n"),
+						"plan",
 					)
 					sendWindowsNotification(`AI Supervisor: Response Approved (${decision.score}/10)`, decision.reasoning)
 					return
@@ -2107,9 +2524,6 @@ export class LocalAiOrchestratorCoordinator {
 				})
 
 				pushLog(`VERDICT: PLAN APPROVED (**${decision.score}/10**). Automatically starting **Act Mode**...`)
-				const actSwitchStart = Date.now()
-				this.setStatus("idle")
-				this.startedAt = undefined
 
 				const callout = buildSupervisorCallout({
 					verdictBadge: `✅ PLAN APPROVED BY SUPERVISOR`,
@@ -2134,191 +2548,205 @@ export class LocalAiOrchestratorCoordinator {
 				this.emitInfoMessage(
 					statusTs,
 					buildApprovedCard(`Automatically switching to **Act Mode** (\`${actModelId ?? "default"}\`)...`),
+					"plan",
 				)
 
-				await this.options.triggerActMode()
-				const actSwitchMs = Date.now() - actSwitchStart
-				pushLog(`Switch to **Act Mode** completed in \`${formatDuration(actSwitchMs)}\`.`)
-				this.emitInfoMessage(
+				pendingAction = {
+					type: "trigger_act",
+					actModelId,
 					statusTs,
-					buildApprovedCard(
-						`Automatically triggered **Act Mode** in \`${formatDuration(actSwitchMs)}\` → Work started with \`${actModelId ?? "default"}\`.`,
-					),
-				)
-				sendWindowsNotification(
-					`AI Supervisor: Plan Approved (${decision.score}/10)`,
-					`${decision.reasoning} → Started Act Mode (${actModelId ?? "default"})`,
-				)
-				return
-			}
+					buildApprovedCard,
+					pushLog,
+					notificationTitle: `AI Supervisor: Plan Approved (${decision.score}/10)`,
+					notificationBody: `${decision.reasoning} → Started Act Mode (${actModelId ?? "default"})`,
+					updateCardAfterSwitch: true,
+				}
+			} else {
+				// Plan rejected / needs modifications
+				const modificationsBullets =
+					decision.suggestedModifications.length > 0
+						? decision.suggestedModifications.map((m, idx) => `${idx + 1}. ${m}`).join("\n")
+						: decision.missingPoints.map((m, idx) => `${idx + 1}. ${m}`).join("\n") || `1. ${decision.reasoning}`
+				const missingBullets =
+					decision.missingPoints.length > 0 ? decision.missingPoints.map((p) => `- ❌ ${p}`).join("\n") : ""
 
-			// Plan rejected / needs modifications
-			this.planRevisionCount += 1
-			const modificationsBullets =
-				decision.suggestedModifications.length > 0
-					? decision.suggestedModifications.map((m, idx) => `${idx + 1}. ${m}`).join("\n")
-					: decision.missingPoints.map((m, idx) => `${idx + 1}. ${m}`).join("\n") || `1. ${decision.reasoning}`
-			const missingBullets =
-				decision.missingPoints.length > 0 ? decision.missingPoints.map((p) => `- ❌ ${p}`).join("\n") : ""
+				if (this.planRevisionCount < this.maxPlanRevisions) {
+					this.planRevisionCount += 1
+					pushLog(
+						`VERDICT: PLAN NEEDS REVISION (**${decision.score}/10** — Revision **${this.planRevisionCount}/${this.maxPlanRevisions}**).`,
+					)
 
-			pushLog(
-				`VERDICT: PLAN NEEDS REVISION (**${decision.score}/10** — Revision **${this.planRevisionCount}/${this.maxPlanRevisions}**).`,
-			)
+					this.setLastEvaluation({
+						phase: "plan",
+						verdict: "revision_requested",
+						score: decision.score,
+						summary: decision.reasoning,
+						timestamp: Date.now(),
+					})
 
-			if (this.planRevisionCount <= this.maxPlanRevisions) {
-				this.setLastEvaluation({
-					phase: "plan",
-					verdict: "revision_requested",
-					score: decision.score,
-					summary: decision.reasoning,
-					timestamp: Date.now(),
-				})
+					const callout = buildSupervisorCallout({
+						verdictBadge: `⚠️ PLAN NEEDS REVISION (Revision ${this.planRevisionCount}/${this.maxPlanRevisions})`,
+						score: decision.score,
+						extraSubtitle: `Requested regeneration from \`${planModelId ?? "default"}\``,
+						evaluationText: decision.reasoning,
+					})
 
-				const callout = buildSupervisorCallout({
-					verdictBadge: `⚠️ PLAN NEEDS REVISION (Revision ${this.planRevisionCount}/${this.maxPlanRevisions})`,
-					score: decision.score,
-					extraSubtitle: `Requested regeneration from \`${planModelId ?? "default"}\``,
-					evaluationText: decision.reasoning,
-				})
-
-				this.emitInfoMessage(
-					statusTs,
-					[
-						callout,
-						`**🔧 Changes Requested by Supervisor (automatically sent to Plan Mode):**\n${modificationsBullets}`,
-						missingBullets ? `**Gaps or Risks Detected:**\n${missingBullets}` : "",
-						`---`,
-						telemetrySummary,
-						formatThinkingPreview(metrics.thinkingText, metrics.estimatedThinkingTokens),
-						`**Operation Log (${traceLogs.length} events):**\n${traceLogs.map((l) => `- ${l}`).join("\n")}`,
-					]
-						.filter(Boolean)
-						.join("\n\n"),
-				)
-				sendWindowsNotification(
-					`AI Supervisor: Plan Needs Revision (${this.planRevisionCount}/${this.maxPlanRevisions})`,
-					`Score ${decision.score}/10: ${decision.reasoning}`,
-				)
-
-				const revisionPrompt = [
-					`${ORCHESTRATOR_REVISION_PREFIX} The AI Orchestrator analyzed your plan against the user's request and requires the following changes before switching to Act Mode:`,
-					"",
-					`Supervisor Evaluation: ${decision.reasoning}`,
-					"",
-					"Mandatory changes to apply to the Plan:",
-					modificationsBullets,
-					"",
-					`User request to satisfy in full:\n"""\n${this.getActiveUserPrompt()}\n"""`,
-					"",
-					"Use read-only tools if necessary to gather missing details, then immediately update and revise the plan in Plan Mode including all the changes listed above.",
-				].join("\n")
-
-				this.startedAt = undefined
-				this.setStatus("idle")
-				this.lastPlanTurnStartedAt = Date.now()
-				await this.options.sendPlanRevisionPrompt(revisionPrompt)
-				return
-			}
-
-			// Max revisions reached: evaluate fallback compromise
-			const isAcceptable =
-				decision.isAcceptableFallback ??
-				(decision.score >= 6 ||
-					(decision.score >= 5 &&
-						decision.missingPoints.length <= 1 &&
-						!decision.reasoning.toLowerCase().includes("critical") &&
-						!decision.reasoning.toLowerCase().includes("unacceptable")))
-
-			if (isAcceptable) {
-				this.setLastEvaluation({
-					phase: "plan",
-					verdict: "accepted_fallback",
-					score: decision.score,
-					summary: decision.reasoning,
-					timestamp: Date.now(),
-				})
-
-				const shouldTriggerAct =
-					this.autonomousChainDepth > 0 || (!this.isCurrentTaskInformational && decision.requiresActExecution !== false)
-				const callout = buildSupervisorCallout({
-					verdictBadge: `🟡 PLAN ACCEPTED WITH RESERVATIONS (Limit ${this.maxPlanRevisions}/${this.maxPlanRevisions})`,
-					score: decision.score,
-					extraSubtitle: shouldTriggerAct ? `Authorized start of Act Mode` : `Response kept in Plan Mode`,
-					evaluationText: decision.reasoning,
-				})
-
-				if (!shouldTriggerAct) {
 					this.emitInfoMessage(
 						statusTs,
 						[
 							callout,
-							missingBullets ? `**Remaining Notes:**\n${missingBullets}` : "",
+							`**🔧 Changes Requested by Supervisor (automatically sent to Plan Mode):**\n${modificationsBullets}`,
+							missingBullets ? `**Gaps or Risks Detected:**\n${missingBullets}` : "",
 							`---`,
 							telemetrySummary,
+							formatThinkingPreview(metrics.thinkingText, metrics.estimatedThinkingTokens),
 							`**Operation Log (${traceLogs.length} events):**\n${traceLogs.map((l) => `- ${l}`).join("\n")}`,
 						]
 							.filter(Boolean)
 							.join("\n\n"),
+						"plan",
 					)
-					return
+					sendWindowsNotification(
+						`AI Supervisor: Plan Needs Revision (${this.planRevisionCount}/${this.maxPlanRevisions})`,
+						`Score ${decision.score}/10: ${decision.reasoning}`,
+					)
+
+					const revisionPrompt = [
+						`${ORCHESTRATOR_REVISION_PREFIX} Revise your plan in Plan Mode (read-only) to apply these required changes:`,
+						`Supervisor Evaluation: ${decision.reasoning}`,
+						"Mandatory changes to apply to the Plan:",
+						modificationsBullets,
+					].join("\n")
+
+					pendingAction = {
+						type: "send_revision",
+						revisionPrompt,
+						statusTs,
+						traceLogs,
+					}
+				} else {
+					// Max revisions reached: evaluate fallback compromise
+					pushLog(
+						`VERDICT: REVISION LIMIT REACHED (**${decision.score}/10** — Limit **${this.maxPlanRevisions}/${this.maxPlanRevisions}**).`,
+					)
+
+					const reasoningLower = decision.reasoning.toLowerCase()
+					const hasCriticalFlag = reasoningLower.includes("critical") || reasoningLower.includes("unacceptable")
+					const heuristicAcceptable =
+						decision.score >= 6 || (decision.score >= 5 && decision.missingPoints.length <= 1 && !hasCriticalFlag)
+					const isAcceptable =
+						decision.isAcceptableFallback === false
+							? false
+							: decision.isAcceptableFallback === true
+								? decision.score >= 5 && !hasCriticalFlag
+								: heuristicAcceptable
+
+					if (isAcceptable) {
+						this.planRevisionCount = 0
+						this.setLastEvaluation({
+							phase: "plan",
+							verdict: "accepted_fallback",
+							score: decision.score,
+							summary: decision.reasoning,
+							timestamp: Date.now(),
+						})
+
+						const callout = buildSupervisorCallout({
+							verdictBadge: `🟡 PLAN ACCEPTED WITH RESERVATIONS (Limit ${this.maxPlanRevisions}/${this.maxPlanRevisions})`,
+							score: decision.score,
+							extraSubtitle: shouldTriggerAct ? `Authorized start of Act Mode` : `Response kept in Plan Mode`,
+							evaluationText: decision.reasoning,
+						})
+
+						if (!shouldTriggerAct) {
+							this.emitInfoMessage(
+								statusTs,
+								[
+									callout,
+									missingBullets ? `**Remaining Notes:**\n${missingBullets}` : "",
+									`---`,
+									telemetrySummary,
+									`**Operation Log (${traceLogs.length} events):**\n${traceLogs.map((l) => `- ${l}`).join("\n")}`,
+								]
+									.filter(Boolean)
+									.join("\n\n"),
+								"plan",
+							)
+							return
+						}
+
+						const buildFallbackCard = (actActionText: string) =>
+							[
+								callout,
+								`**⚡ Orchestrator Action:** ${actActionText}`,
+								missingBullets ? `**Remaining Notes:**\n${missingBullets}` : "",
+								`---`,
+								telemetrySummary,
+								`**Operation Log (${traceLogs.length} events):**\n${traceLogs.map((l) => `- ${l}`).join("\n")}`,
+							]
+								.filter(Boolean)
+								.join("\n\n")
+
+						this.emitInfoMessage(
+							statusTs,
+							buildFallbackCard(
+								`Plan deemed sufficiently executable → Automatically switching to **Act Mode** (\`${actModelId ?? "default"}\`)...`,
+							),
+							"plan",
+						)
+
+						pendingAction = {
+							type: "trigger_act",
+							actModelId,
+							statusTs,
+							buildApprovedCard: buildFallbackCard,
+							pushLog,
+							notificationTitle: `AI Supervisor: Plan Accepted with Reservations (${decision.score}/10)`,
+							notificationBody: `Revision limit reached → Starting Act Mode`,
+							updateCardAfterSwitch: false,
+						}
+					} else {
+						// Critical block: require manual user decision
+						this.setLastEvaluation({
+							phase: "plan",
+							verdict: "blocked",
+							score: decision.score,
+							summary: decision.reasoning,
+							timestamp: Date.now(),
+						})
+
+						const blockedCallout = buildSupervisorCallout({
+							verdictBadge: `🛑 PLAN BLOCKED — USER INTERVENTION REQUIRED`,
+							score: decision.score,
+							extraSubtitle: `Limit of ${this.maxPlanRevisions}/${this.maxPlanRevisions} revisions reached`,
+							evaluationText: decision.reasoning,
+						})
+
+						this.emitInfoMessage(
+							statusTs,
+							[
+								blockedCallout,
+								`**⚡ Orchestrator Action:** Precautionary block active *(Act Mode NOT started automatically)*. You can send corrective instructions in Plan Mode or manually start Act.`,
+								missingBullets ? `**Critical Issues Detected:**\n${missingBullets}` : "",
+								`**Required Changes:**\n${modificationsBullets}`,
+								`---`,
+								telemetrySummary,
+								`**Operation Log (${traceLogs.length} events):**\n${traceLogs.map((l) => `- ${l}`).join("\n")}`,
+							]
+								.filter(Boolean)
+								.join("\n\n"),
+							"plan",
+						)
+						sendWindowsNotification(
+							`AI Supervisor: User Intervention Required (${decision.score}/10)`,
+							decision.reasoning,
+						)
+					}
 				}
-
-				this.setStatus("idle")
-				this.startedAt = undefined
-				this.emitInfoMessage(
-					statusTs,
-					[
-						callout,
-						`**⚡ Orchestrator Action:** Plan deemed sufficiently executable → Automatically switching to **Act Mode** (\`${actModelId ?? "default"}\`)...`,
-						missingBullets ? `**Remaining Notes:**\n${missingBullets}` : "",
-						`---`,
-						telemetrySummary,
-						`**Operation Log (${traceLogs.length} events):**\n${traceLogs.map((l) => `- ${l}`).join("\n")}`,
-					]
-						.filter(Boolean)
-						.join("\n\n"),
-				)
-				sendWindowsNotification(
-					`AI Supervisor: Plan Accepted with Reservations (${decision.score}/10)`,
-					`Revision limit reached → Starting Act Mode`,
-				)
-				await this.options.triggerActMode()
-				return
 			}
-
-			// Critical block: require manual user decision
-			this.setLastEvaluation({
-				phase: "plan",
-				verdict: "blocked",
-				score: decision.score,
-				summary: decision.reasoning,
-				timestamp: Date.now(),
-			})
-
-			const blockedCallout = buildSupervisorCallout({
-				verdictBadge: `🛑 PLAN BLOCKED — USER INTERVENTION REQUIRED`,
-				score: decision.score,
-				extraSubtitle: `Limit of ${this.maxPlanRevisions}/${this.maxPlanRevisions} revisions reached`,
-				evaluationText: decision.reasoning,
-			})
-
-			this.emitInfoMessage(
-				statusTs,
-				[
-					blockedCallout,
-					`**⚡ Orchestrator Action:** Precautionary block active *(Act Mode NOT started automatically)*. You can send corrective instructions in Plan Mode or manually start Act.`,
-					missingBullets ? `**Critical Issues Detected:**\n${missingBullets}` : "",
-					`**Required Changes:**\n${modificationsBullets}`,
-					`---`,
-					telemetrySummary,
-					`**Operation Log (${traceLogs.length} events):**\n${traceLogs.map((l) => `- ${l}`).join("\n")}`,
-				]
-					.filter(Boolean)
-					.join("\n\n"),
-			)
-			sendWindowsNotification(`AI Supervisor: User Intervention Required (${decision.score}/10)`, decision.reasoning)
 		} catch (error) {
-			if ((error as Error)?.name === "AbortError") {
+			if (!this.isEvaluationCurrent(evalGen) || (error as Error)?.name === "AbortError") {
+				rollbackPlanTsIfUnreset()
 				return
 			}
 			const errMsg = error instanceof Error ? error.message : String(error)
@@ -2330,11 +2758,77 @@ export class LocalAiOrchestratorCoordinator {
 					`> ⚠️ **Error during Plan verification:** \`${errMsg}\``,
 					`**Operation Log:**\n${traceLogs.map((l) => `- ${l}`).join("\n")}`,
 				].join("\n\n"),
+				"plan",
 			)
 		} finally {
-			this.isEvaluatingPlan = false
-			this.startedAt = undefined
-			this.setStatus("idle")
+			if (this.evaluationGeneration === evalGen) {
+				this.isEvaluatingPlan = false
+				this.startedAt = undefined
+				this.setStatus("idle")
+			}
+		}
+
+		// Execute post-evaluation actions OUTSIDE the try/finally lock so subsequent Plan/Act turns
+		// triggered inline by callbacks are never blocked or clobbered by this turn's finally block.
+		if (!pendingAction || !this.isEvaluationCurrent(evalGen)) {
+			return
+		}
+
+		if (pendingAction.type === "trigger_act") {
+			const actSwitchStart = Date.now()
+			try {
+				await this.options.triggerActMode()
+				if (!this.isEvaluationCurrent(evalGen)) {
+					return
+				}
+				const actSwitchMs = Date.now() - actSwitchStart
+				if (pendingAction.updateCardAfterSwitch) {
+					pendingAction.pushLog(`Switch to **Act Mode** completed in \`${formatDuration(actSwitchMs)}\`.`)
+					this.emitInfoMessage(
+						pendingAction.statusTs,
+						pendingAction.buildApprovedCard(
+							`Automatically triggered **Act Mode** in \`${formatDuration(actSwitchMs)}\` → Work started with \`${pendingAction.actModelId ?? "default"}\`.`,
+						),
+						"plan",
+					)
+				}
+				sendWindowsNotification(pendingAction.notificationTitle, pendingAction.notificationBody)
+			} catch (error) {
+				if (!this.isEvaluationCurrent(evalGen)) {
+					return
+				}
+				const errMsg = error instanceof Error ? error.message : String(error)
+				Logger.error("[LocalAiOrchestrator] Failed to trigger Act Mode:", error)
+				this.emitInfoMessage(
+					pendingAction.statusTs,
+					[
+						`## 🛡️ Supervisor Evaluation`,
+						`> ⚠️ **Error switching to Act Mode:** \`${errMsg}\``,
+						`**Operation Log:**\n${traceLogs.map((l) => `- ${l}`).join("\n")}`,
+					].join("\n\n"),
+					"plan",
+				)
+			}
+		} else if (pendingAction.type === "send_revision") {
+			try {
+				this.lastPlanTurnStartedAt = Date.now()
+				await this.options.sendPlanRevisionPrompt(pendingAction.revisionPrompt)
+			} catch (error) {
+				if (!this.isEvaluationCurrent(evalGen)) {
+					return
+				}
+				const errMsg = error instanceof Error ? error.message : String(error)
+				Logger.error("[LocalAiOrchestrator] Failed to send Plan revision prompt:", error)
+				this.emitInfoMessage(
+					pendingAction.statusTs,
+					[
+						`## 🛡️ Supervisor Evaluation`,
+						`> ⚠️ **Error sending Plan revision:** \`${errMsg}\``,
+						`**Operation Log:**\n${pendingAction.traceLogs.map((l) => `- ${l}`).join("\n")}`,
+					].join("\n\n"),
+					"plan",
+				)
+			}
 		}
 	}
 
@@ -2342,23 +2836,23 @@ export class LocalAiOrchestratorCoordinator {
 		orchestratorModel: string,
 		planText: string,
 		effort: OrchestratorReasoningEffort,
+		evalGen: number,
 		pushLog: (step: string) => void,
 		onLiveUpdate: (activity: string, thinking?: string, partialContent?: string) => void,
 	): Promise<{ decision: OrchestratorPlanDecision; metrics: LlmCallMetrics }> {
 		const systemPrompt = [
-			"You are the supervisory AI Orchestrator in Cline.",
-			"Verify whether the Plan adequately addresses the user's request.",
+			"Supervisory AI Orchestrator in Cline. Evaluate whether the Plan satisfies the user's request.",
 			"RULES:",
-			'1. If the plan is reasonable, coherent, and executable (even if imperfect), set "valid": true.',
-			'2. Reject the plan ("valid": false) ONLY if it is off-track, incomplete on essential requirements, or destructive.',
-			'3. Set "requiresActExecution": false ONLY if the user directly asked a purely conversational/informational question (e.g., "do I need to push?") and the Plan Mode response has already answered it completely without needing any file edits, builds, tests, or commands in Act Mode. Otherwise ALWAYS set "requiresActExecution": true.',
-			"4. Respond EXCLUSIVELY with valid JSON (no text outside the JSON):",
+			'1. "valid": true if coherent and executable (even if imperfect); false ONLY if off-track, missing essential requirements, or destructive.',
+			'2. "isAcceptableFallback": true ONLY if safe and executable with minor gaps (score >= 6); false if unsafe, off-track, or missing critical items.',
+			'3. "requiresActExecution": false ONLY for purely informational questions already fully answered in Plan Mode with no edits/builds/tests/commands needed; otherwise true.',
+			"4. Output ONLY valid JSON:",
 			"{",
 			'  "valid": true,',
 			'  "requiresActExecution": true,',
 			'  "isAcceptableFallback": true,',
 			'  "score": 8,',
-			'  "reasoning": "Clear and direct evaluation from the Supervisor",',
+			'  "reasoning": "Concise supervisor evaluation",',
 			'  "strengths": ["Covered point"],',
 			'  "missingPoints": [],',
 			'  "suggestedModifications": []',
@@ -2388,23 +2882,34 @@ export class LocalAiOrchestratorCoordinator {
 			maxTokens: 2048,
 			reasoningEffort: effort,
 			phaseLabel: "Plan",
+			evalGen,
 			pushLog,
 			onLiveUpdate,
 		})
 
-		const parsed = extractFirstJsonObject(metrics.content) || extractFirstJsonObject(metrics.thinkingText)
+		const hasPlanSchema = (obj: Record<string, unknown>) => "valid" in obj || "reasoning" in obj || "score" in obj
+		const parsed =
+			extractFirstJsonObject(metrics.content, hasPlanSchema) || extractFirstJsonObject(metrics.thinkingText, hasPlanSchema)
+
 		if (!parsed) {
-			const cleanedText = stripThinkingBlocks(metrics.content) || metrics.thinkingText
+			const cleanedText = (stripThinkingBlocks(metrics.content) || metrics.thinkingText || "").trim()
+			const explicitValidMatch = /"valid"\s*:\s*"?(true|false)"?/i.exec(cleanedText)
 			const lower = cleanedText.toLowerCase()
-			const looksApproved =
-				lower.includes('"valid": true') ||
-				lower.includes('"valid":true') ||
-				(lower.includes("approved") && !lower.includes("not approved") && !lower.includes("invalid"))
+			const hasNegatedApproval =
+				/\b(?:not|no|never|cannot|can't|should not|must not)\s+(?:be\s+)?approved\b|\b(?:unapproved|disapproved|rejected|invalid)\b/i.test(
+					lower,
+				)
+			const looksApproved = explicitValidMatch
+				? explicitValidMatch[1].toLowerCase() === "true"
+				: /\bapproved\b/i.test(lower) && !hasNegatedApproval
+			const extractedReasoning =
+				extractPartialJsonStringField(cleanedText, "reasoning") ||
+				(cleanedText.startsWith("{") || cleanedText.startsWith("```") ? "" : cleanedText.slice(0, 600))
 			return {
 				decision: {
 					valid: looksApproved,
 					score: looksApproved ? 8 : 5,
-					reasoning: cleanedText.slice(0, 600) || "Evaluation completed.",
+					reasoning: extractedReasoning || "Evaluation completed.",
 					strengths: [],
 					missingPoints: [],
 					suggestedModifications: looksApproved
@@ -2416,16 +2921,13 @@ export class LocalAiOrchestratorCoordinator {
 			}
 		}
 
-		const valid = Boolean(parsed.valid)
-		const score =
-			typeof parsed.score === "number" && Number.isFinite(parsed.score)
-				? Math.max(1, Math.min(10, Math.round(parsed.score)))
-				: valid
-					? 8
-					: 4
+		const valid = parseBooleanField(parsed.valid) ?? false
+		const score = parseScoreField(parsed.score) ?? (valid ? 8 : 4)
 		const missingPoints = Array.isArray(parsed.missingPoints)
 			? parsed.missingPoints.filter((p): p is string => typeof p === "string" && p.trim().length > 0)
 			: []
+		const parsedFallback = parseBooleanField(parsed.isAcceptableFallback)
+		const parsedRequiresAct = parseBooleanField(parsed.requiresActExecution)
 
 		return {
 			decision: {
@@ -2444,12 +2946,8 @@ export class LocalAiOrchestratorCoordinator {
 				suggestedModifications: Array.isArray(parsed.suggestedModifications)
 					? parsed.suggestedModifications.filter((m): m is string => typeof m === "string" && m.trim().length > 0)
 					: missingPoints,
-				isAcceptableFallback:
-					typeof parsed.isAcceptableFallback === "boolean" ? parsed.isAcceptableFallback : valid || score >= 6,
-				requiresActExecution:
-					typeof parsed.requiresActExecution === "boolean"
-						? parsed.requiresActExecution
-						: !this.isCurrentTaskInformational,
+				isAcceptableFallback: parsedFallback,
+				requiresActExecution: parsedRequiresAct ?? !this.isCurrentTaskInformational,
 			},
 			metrics,
 		}
@@ -2484,6 +2982,23 @@ export class LocalAiOrchestratorCoordinator {
 			}
 
 			if (msg.type === "say" && (msg.say === "task" || msg.say === "user_feedback")) {
+				break
+			}
+
+			// Prevent cross-mode bleed between Plan Mode and Act Mode turns within the same task
+			if (
+				targetMode === "act" &&
+				((msg.type === "ask" && msg.ask === "plan_mode_respond") ||
+					(msg.type === "say" && msg.say === "plan_completion_result") ||
+					(msg.type === "say" && msg.say === "info" && this.persistedCards.get(msg.ts)?.phase === "plan"))
+			) {
+				break
+			}
+			if (
+				targetMode === "plan" &&
+				((msg.type === "ask" && msg.ask === "act_mode_respond") ||
+					(msg.type === "say" && msg.say === "info" && this.persistedCards.get(msg.ts)?.phase === "act"))
+			) {
 				break
 			}
 
@@ -2533,14 +3048,13 @@ export class LocalAiOrchestratorCoordinator {
 		}
 
 		const { baseUrl, apiKey } = this.getOpenAiEndpointAndKey()
+		const controller = new AbortController()
+		const timeout = setTimeout(() => controller.abort(), 3000)
 		try {
-			const controller = new AbortController()
-			const timeout = setTimeout(() => controller.abort(), 3000)
 			const res = await fetch(`${baseUrl}/models`, {
 				headers: apiKey ? { Authorization: `Bearer ${apiKey}` } : undefined,
 				signal: controller.signal,
 			})
-			clearTimeout(timeout)
 			if (!res.ok) {
 				return this.cachedAvailableModels
 			}
@@ -2560,6 +3074,8 @@ export class LocalAiOrchestratorCoordinator {
 			return models
 		} catch {
 			return this.cachedAvailableModels
+		} finally {
+			clearTimeout(timeout)
 		}
 	}
 
@@ -2570,6 +3086,8 @@ export class LocalAiOrchestratorCoordinator {
 		maxTokens: number
 		reasoningEffort?: OrchestratorReasoningEffort
 		phaseLabel: "Prompt" | "Plan" | "Act"
+		evalGen: number
+		allowSelfRecovery?: boolean
 		pushLog: (step: string) => void
 		onLiveUpdate: (activity: string, thinking?: string, partialContent?: string) => void
 	}): Promise<LlmCallMetrics> {
@@ -2580,6 +3098,8 @@ export class LocalAiOrchestratorCoordinator {
 			maxTokens,
 			reasoningEffort = "low",
 			phaseLabel,
+			evalGen,
+			allowSelfRecovery = true,
 			pushLog,
 			onLiveUpdate,
 		} = params
@@ -2587,12 +3107,21 @@ export class LocalAiOrchestratorCoordinator {
 		const currentStatus: OrchestratorStatus =
 			phaseLabel === "Prompt" ? "evaluating_prompt" : phaseLabel === "Act" ? "evaluating_act" : "evaluating_plan"
 		const estimatedPromptTokens = estimateTokens(systemPrompt) + estimateTokens(userPrompt)
+		const isCurrent = () => this.isEvaluationCurrent(evalGen)
+
+		if (!isCurrent()) {
+			throw createAbortError("Orchestrator evaluation cancelled")
+		}
 
 		const vramCheckStart = Date.now()
 		this.setStatus(currentStatus, "Checking VRAM...")
 		onLiveUpdate("🔎 Checking VRAM status on LocalAI Gateway (`/_localai/status`)...")
 		const previouslyLoadedModels = await this.probeLoadedGatewayModels()
 		const vramCheckMs = Date.now() - vramCheckStart
+
+		if (!isCurrent()) {
+			throw createAbortError("Orchestrator evaluation cancelled")
+		}
 
 		let vramUnloadBeforeMs = 0
 		const otherLoaded = previouslyLoadedModels.filter((m) => m.toLowerCase() !== modelId.toLowerCase())
@@ -2601,8 +3130,11 @@ export class LocalAiOrchestratorCoordinator {
 			this.setStatus(currentStatus, "Unloading VRAM...")
 			onLiveUpdate(`🧹 Unloading \`${otherLoaded.join(", ")}\` from VRAM...`)
 			const unloadStart = Date.now()
-			await this.freeGatewayVramAndWait(modelId, 16_000)
+			await this.freeGatewayVramAndWait(modelId, 16_000, isCurrent)
 			vramUnloadBeforeMs = Date.now() - unloadStart
+			if (!isCurrent()) {
+				throw createAbortError("Orchestrator evaluation cancelled")
+			}
 			pushLog(`VRAM freed and verified in **${formatDuration(vramUnloadBeforeMs)}**.`)
 		} else if (previouslyLoadedModels.some((m) => m.toLowerCase() === modelId.toLowerCase())) {
 			pushLog(`Model \`${modelId}\` already warm in VRAM (${formatDuration(vramCheckMs)}).`)
@@ -2626,10 +3158,16 @@ export class LocalAiOrchestratorCoordinator {
 		)
 
 		let ttftTimedOut = false
+		let overallTimedOut = false
 		const abortController = new AbortController()
 		this.activeAbortController = abortController
+
 		// Overall 180s safety cap + 75s first-token (TTFT/model-swap) watchdog so a stuck model swap never hangs infinitely.
-		const timeout = setTimeout(() => abortController.abort(), 180_000)
+		const timeout = setTimeout(() => {
+			overallTimedOut = true
+			Logger.warn(`[LocalAiOrchestrator] Overall 180s timeout triggered for '${modelId}'; aborting request`)
+			abortController.abort()
+		}, 180_000)
 		const ttftWatchdog = setTimeout(() => {
 			if (firstTokenAtMs === 0) {
 				ttftTimedOut = true
@@ -2647,7 +3185,7 @@ export class LocalAiOrchestratorCoordinator {
 		let tickerActive = true
 		let isProbingProgress = false
 		const tickerTimer = setInterval(async () => {
-			if (!tickerActive) {
+			if (!tickerActive || !isCurrent()) {
 				return
 			}
 			if (firstTokenAtMs === 0) {
@@ -2657,7 +3195,7 @@ export class LocalAiOrchestratorCoordinator {
 				isProbingProgress = true
 				try {
 					const progress = await this.probePromptProgress()
-					if (!tickerActive || firstTokenAtMs > 0) {
+					if (!tickerActive || firstTokenAtMs > 0 || !isCurrent()) {
 						return
 					}
 					const curElapsedSec = ((Date.now() - llmStartMs) / 1000).toFixed(1)
@@ -2691,9 +3229,19 @@ export class LocalAiOrchestratorCoordinator {
 				)
 			}
 		}, 650)
+		tickerTimer.unref?.()
+
+		const clearTimers = () => {
+			tickerActive = false
+			clearInterval(tickerTimer)
+			clearTimeout(timeout)
+			clearTimeout(ttftWatchdog)
+		}
 
 		let vramUnloadAfterMs = 0
 		let didUnloadAfter = false
+		let delegatedToRetry = false
+
 		try {
 			const res = await fetch(`${baseUrl}/chat/completions`, {
 				method: "POST",
@@ -2756,6 +3304,7 @@ export class LocalAiOrchestratorCoordinator {
 
 						if ((reasoningPiece || contentPiece) && firstTokenAtMs === 0) {
 							firstTokenAtMs = Date.now()
+							clearTimeout(ttftWatchdog)
 							pushLog(
 								`⚡ First token from \`${modelId}\` (TTFT: **${formatDuration(firstTokenAtMs - llmStartMs)}**).`,
 							)
@@ -2772,7 +3321,7 @@ export class LocalAiOrchestratorCoordinator {
 						}
 
 						const now = Date.now()
-						if (now - lastUiUpdateMs >= 400) {
+						if (now - lastUiUpdateMs >= 400 && isCurrent()) {
 							lastUiUpdateMs = now
 							const genSec = Math.max(0.1, (now - (firstTokenAtMs || llmStartMs)) / 1000)
 							const thinkToks = estimateTokens(getCombinedThinking())
@@ -2793,23 +3342,29 @@ export class LocalAiOrchestratorCoordinator {
 					}
 				}
 
-				while (true) {
-					const { done, value } = await reader.read()
-					if (done) {
-						sseBuffer += decoder.decode()
-						if (sseBuffer.trim()) {
-							for (const remainingLine of sseBuffer.split("\n")) {
-								processSseLine(remainingLine)
+				try {
+					while (true) {
+						const { done, value } = await reader.read()
+						if (done) {
+							sseBuffer += decoder.decode()
+							if (sseBuffer.trim()) {
+								for (const remainingLine of sseBuffer.split("\n")) {
+									processSseLine(remainingLine)
+								}
 							}
+							break
 						}
-						break
+						sseBuffer += decoder.decode(value, { stream: true })
+						const lines = sseBuffer.split("\n")
+						sseBuffer = lines.pop() ?? ""
+						for (const rawLine of lines) {
+							processSseLine(rawLine)
+						}
 					}
-					sseBuffer += decoder.decode(value, { stream: true })
-					const lines = sseBuffer.split("\n")
-					sseBuffer = lines.pop() ?? ""
-					for (const rawLine of lines) {
-						processSseLine(rawLine)
-					}
+				} finally {
+					try {
+						reader.releaseLock()
+					} catch {}
 				}
 			} else {
 				const data = (await res.json()) as {
@@ -2826,6 +3381,8 @@ export class LocalAiOrchestratorCoordinator {
 				pushLog(`Response received from \`${modelId}\` in **${formatDuration(firstTokenAtMs - llmStartMs)}**.`)
 			}
 
+			clearTimers()
+
 			const llmEndMs = Date.now()
 			const totalLlmMs = Math.max(1, llmEndMs - llmStartMs)
 			const ttftMs = firstTokenAtMs > 0 ? Math.max(1, firstTokenAtMs - llmStartMs) : totalLlmMs
@@ -2834,8 +3391,8 @@ export class LocalAiOrchestratorCoordinator {
 			const finalCleanContent = getCleanContent()
 			const estimatedThinkingTokens = finalThinking ? estimateTokens(finalThinking) : 0
 			const estimatedOutputTokens = finalCleanContent ? estimateTokens(finalCleanContent) : 0
-			const tokensPerSecond =
-				Math.max(1, estimatedThinkingTokens + estimatedOutputTokens) / Math.max(0.05, generationMs / 1000)
+			const totalGeneratedTokens = estimatedThinkingTokens + estimatedOutputTokens
+			const tokensPerSecond = totalGeneratedTokens > 0 ? totalGeneratedTokens / Math.max(0.05, generationMs / 1000) : 0
 
 			if (hasReadableStream && contentType.includes("text/event-stream")) {
 				pushLog(
@@ -2843,13 +3400,14 @@ export class LocalAiOrchestratorCoordinator {
 				)
 			}
 
-			tickerActive = false
-			clearInterval(tickerTimer)
-			clearTimeout(ttftWatchdog)
+			if (!isCurrent()) {
+				throw createAbortError("Orchestrator evaluation cancelled")
+			}
+
 			this.setStatus(currentStatus, "Releasing VRAM...")
 			onLiveUpdate(`🧹 Releasing VRAM for \`${modelId}\`...`, finalThinking, finalCleanContent)
 			const unloadAfterStart = Date.now()
-			await this.freeGatewayVramAndWait(undefined, 16_000)
+			await this.freeGatewayVramAndWait(undefined, 16_000, isCurrent)
 			didUnloadAfter = true
 			vramUnloadAfterMs = Date.now() - unloadAfterStart
 			pushLog(`VRAM released and verified in **${formatDuration(vramUnloadAfterMs)}**.`)
@@ -2872,55 +3430,105 @@ export class LocalAiOrchestratorCoordinator {
 				finishReason,
 			}
 		} catch (err) {
-			const msg = err instanceof Error ? err.message : String(err)
-			const isGatewayFailure = ttftTimedOut || /HTTP (502|503|504)/.test(msg)
-			if (isGatewayFailure && !this.didSelfRecoverThisCall) {
-				this.didSelfRecoverThisCall = true
-				pushLog(`⚠️ Execution stalled (${ttftTimedOut ? "75s TTFT/swap timeout" : msg}). Starting self-recovery...`)
-				this.setStatus(currentStatus, "Self-recovery...")
-				onLiveUpdate(`🛠️ Self-recovery: diagnosing & resetting stuck model/server for \`${modelId}\`...`)
-				await this.recoverStuckGatewayAsync(modelId, pushLog)
-				// Retry once after self-recovery
-				return await this.callOrchestratorLlmVerbose(params)
-			}
-			throw err
-		} finally {
-			this.didSelfRecoverThisCall = false
-			tickerActive = false
-			clearInterval(tickerTimer)
-			clearTimeout(timeout)
-			clearTimeout(ttftWatchdog)
+			// Stop outer timers immediately before any self-recovery or retry so they never race the retry
+			clearTimers()
 			if (this.activeAbortController === abortController) {
 				this.activeAbortController = undefined
 			}
-			if (!didUnloadAfter) {
-				await this.freeGatewayVramAndWait(undefined, 16_000)
+
+			if (!isCurrent()) {
+				throw err
+			}
+
+			const msg = err instanceof Error ? err.message : String(err)
+			const isGatewayFailure = ttftTimedOut || /HTTP (502|503|504)/.test(msg)
+			if (isGatewayFailure && allowSelfRecovery) {
+				delegatedToRetry = true
+				pushLog(`⚠️ Execution stalled (${ttftTimedOut ? "75s TTFT/swap timeout" : msg}). Starting self-recovery...`)
+				this.setStatus(currentStatus, "Self-recovery...")
+				onLiveUpdate(`🛠️ Self-recovery: diagnosing & resetting stuck model/server for \`${modelId}\`...`)
+				await this.recoverStuckGatewayAsync(modelId, pushLog, isCurrent)
+				if (!isCurrent()) {
+					throw createAbortError("Orchestrator evaluation cancelled during self-recovery")
+				}
+				// Retry once after self-recovery
+				return await this.callOrchestratorLlmVerbose({ ...params, allowSelfRecovery: false })
+			}
+
+			// Convert internal watchdog aborts into explicit timeout Errors so callers never swallow them as cancellation AbortErrors
+			if (ttftTimedOut) {
+				throw new Error(`Orchestrator LLM request timed out waiting for first token (75s) for '${modelId}'`)
+			}
+			if (overallTimedOut) {
+				throw new Error(`Orchestrator LLM request timed out after 180s for '${modelId}'`)
+			}
+			throw err
+		} finally {
+			clearTimers()
+			if (this.activeAbortController === abortController) {
+				this.activeAbortController = undefined
+			}
+			// Only release VRAM on non-delegated failure when this evaluation still owns the gateway
+			if (!didUnloadAfter && !delegatedToRetry && isCurrent()) {
+				await this.freeGatewayVramAndWait(undefined, 16_000, isCurrent)
 			}
 		}
 	}
 
-	private didSelfRecoverThisCall = false
-
-	private async recoverStuckGatewayAsync(modelId: string, pushLog: (msg: string) => void): Promise<void> {
+	private async postGatewayControl(endpointPath: string, timeoutMs = 10_000): Promise<void> {
+		const controller = new AbortController()
+		const timeout = setTimeout(() => controller.abort(), timeoutMs)
 		try {
+			await fetch(`${this.gatewayBaseUrl}${endpointPath}`, { method: "POST", signal: controller.signal })
+		} catch {
+			// Best-effort control request
+		} finally {
+			clearTimeout(timeout)
+		}
+	}
+
+	private async recoverStuckGatewayAsync(
+		modelId: string,
+		pushLog: (msg: string) => void,
+		shouldContinue: () => boolean,
+	): Promise<void> {
+		try {
+			if (!shouldContinue()) {
+				return
+			}
 			const loaded = await this.probeLoadedGatewayModels()
+			if (!shouldContinue()) {
+				return
+			}
 			if (loaded.length > 0) {
 				pushLog(`Diagnosis: model(s) still active in VRAM (${loaded.join(", ")}). Attempting VRAM unload...`)
-				await this.freeGatewayVramAndWait(undefined, 10_000)
+				await this.freeGatewayVramAndWait(undefined, 10_000, shouldContinue)
+			}
+			if (!shouldContinue()) {
+				return
 			}
 
 			const remaining = await this.probeLoadedGatewayModelsOrNull()
+			if (!shouldContinue()) {
+				return
+			}
 			const stillStuck = remaining === null || remaining.length > 0
 			if (stillStuck) {
 				pushLog(
 					`Diagnosis: ${remaining === null ? "gateway/llama-server unresponsive" : `model(s) stuck (${remaining.join(", ")})`}. Restarting llama-server...`,
 				)
-				await fetch(`${this.gatewayBaseUrl}/_localai/llm/stop`, { method: "POST" }).catch(() => {})
+				await this.postGatewayControl("/_localai/llm/stop", 10_000)
 				await new Promise((r) => setTimeout(r, 1500))
-				await fetch(`${this.gatewayBaseUrl}/_localai/llm/start`, { method: "POST" }).catch(() => {})
+				if (!shouldContinue()) {
+					return
+				}
+				await this.postGatewayControl("/_localai/llm/start", 10_000)
 
 				const deadline = Date.now() + 20_000
 				while (Date.now() < deadline) {
+					if (!shouldContinue()) {
+						return
+					}
 					const models = await this.probeLoadedGatewayModelsOrNull()
 					if (models !== null) {
 						pushLog(`llama-server restarted and ready for \`${modelId}\`.`)
@@ -2938,27 +3546,14 @@ export class LocalAiOrchestratorCoordinator {
 	}
 
 	private async probeLoadedGatewayModels(): Promise<string[]> {
-		try {
-			const controller = new AbortController()
-			const timeout = setTimeout(() => controller.abort(), 2500)
-			const statusRes = await fetch(`${this.gatewayBaseUrl}/_localai/status`, { signal: controller.signal })
-			clearTimeout(timeout)
-			if (statusRes.ok) {
-				const statusData = (await statusRes.json()) as { llm?: { loadedModels?: string[] } }
-				if (Array.isArray(statusData?.llm?.loadedModels)) {
-					return statusData.llm.loadedModels
-				}
-			}
-		} catch {}
-		return []
+		return (await this.probeLoadedGatewayModelsOrNull()) ?? []
 	}
 
 	private async probeLoadedGatewayModelsOrNull(): Promise<string[] | null> {
+		const controller = new AbortController()
+		const timeout = setTimeout(() => controller.abort(), 2500)
 		try {
-			const controller = new AbortController()
-			const timeout = setTimeout(() => controller.abort(), 2500)
 			const statusRes = await fetch(`${this.gatewayBaseUrl}/_localai/status`, { signal: controller.signal })
-			clearTimeout(timeout)
 			if (statusRes.ok) {
 				const statusData = (await statusRes.json()) as { llm?: { loadedModels?: string[] } }
 				if (Array.isArray(statusData?.llm?.loadedModels)) {
@@ -2966,23 +3561,28 @@ export class LocalAiOrchestratorCoordinator {
 				}
 				return []
 			}
-		} catch {}
+		} catch {
+		} finally {
+			clearTimeout(timeout)
+		}
 		return null
 	}
 
 	private async probePromptProgress(): Promise<number | null> {
+		const controller = new AbortController()
+		const timeout = setTimeout(() => controller.abort(), 500)
 		try {
-			const controller = new AbortController()
-			const timeout = setTimeout(() => controller.abort(), 500)
 			const res = await fetch(`${this.gatewayBaseUrl}/_localai/prompt_progress`, { signal: controller.signal })
-			clearTimeout(timeout)
 			if (res.ok) {
 				const data = (await res.json()) as { progress?: number | null }
 				if (typeof data?.progress === "number") {
 					return data.progress
 				}
 			}
-		} catch {}
+		} catch {
+		} finally {
+			clearTimeout(timeout)
+		}
 		return null
 	}
 
@@ -2990,7 +3590,14 @@ export class LocalAiOrchestratorCoordinator {
 	 * Requests `/_localai/free-vram` and polls `/_localai/status` until no conflicting LLM remains in VRAM
 	 * (mirroring manual "Liberare VRAM (Unload Modelli)" in LocalAITray).
 	 */
-	private async freeGatewayVramAndWait(allowedModelId?: string, maxWaitMs = 15_000): Promise<void> {
+	private async freeGatewayVramAndWait(
+		allowedModelId?: string,
+		maxWaitMs = 15_000,
+		shouldContinue: () => boolean = () => true,
+	): Promise<void> {
+		if (!shouldContinue()) {
+			return
+		}
 		const deadline = Date.now() + maxWaitMs
 		const allowedLower = allowedModelId?.trim().toLowerCase()
 
@@ -2998,6 +3605,9 @@ export class LocalAiOrchestratorCoordinator {
 
 		let retryPostSent = false
 		while (Date.now() < deadline) {
+			if (!shouldContinue()) {
+				return
+			}
 			const loaded = await this.probeLoadedGatewayModelsOrNull()
 			if (loaded === null) {
 				// Gateway does not expose /_localai/status (or unit-test mock); single POST is sufficient.
@@ -3014,6 +3624,10 @@ export class LocalAiOrchestratorCoordinator {
 			await new Promise((resolve) => setTimeout(resolve, 150))
 		}
 
+		if (!shouldContinue()) {
+			return
+		}
+
 		// Self-recovery fallback: if conflicting model(s) are still stuck in VRAM after deadline, restart llama-server
 		const remainingAfterDeadline = await this.probeLoadedGatewayModelsOrNull()
 		const stillConflicting = remainingAfterDeadline
@@ -3021,15 +3635,21 @@ export class LocalAiOrchestratorCoordinator {
 				? remainingAfterDeadline.filter((m) => m.toLowerCase() !== allowedLower)
 				: remainingAfterDeadline
 			: []
-		if (stillConflicting.length > 0) {
+		if (stillConflicting.length > 0 && shouldContinue()) {
 			Logger.warn(
 				`[LocalAiOrchestrator] VRAM unload failed after ${maxWaitMs}ms (still active: ${stillConflicting.join(", ")}). Restarting llama-server for self-recovery...`,
 			)
-			await fetch(`${this.gatewayBaseUrl}/_localai/llm/stop`, { method: "POST" }).catch(() => {})
+			await this.postGatewayControl("/_localai/llm/stop", 10_000)
 			await new Promise((resolve) => setTimeout(resolve, 1500))
-			await fetch(`${this.gatewayBaseUrl}/_localai/llm/start`, { method: "POST" }).catch(() => {})
+			if (!shouldContinue()) {
+				return
+			}
+			await this.postGatewayControl("/_localai/llm/start", 10_000)
 			const restartDeadline = Date.now() + 20_000
 			while (Date.now() < restartDeadline) {
+				if (!shouldContinue()) {
+					return
+				}
 				const postRestart = await this.probeLoadedGatewayModelsOrNull()
 				if (postRestart !== null) {
 					break
@@ -3040,25 +3660,28 @@ export class LocalAiOrchestratorCoordinator {
 	}
 
 	private async sendFreeGatewayVramPost(timeoutMs = 15_000): Promise<void> {
-		try {
-			const controller = new AbortController()
-			const timeout = setTimeout(() => controller.abort(), timeoutMs)
-			await fetch(`${this.gatewayBaseUrl}/_localai/free-vram`, { method: "POST", signal: controller.signal })
-			clearTimeout(timeout)
-		} catch {}
+		await this.postGatewayControl("/_localai/free-vram", timeoutMs)
 	}
 
-	private emitInfoMessage(ts: number, text: string): void {
+	private emitInfoMessage(
+		ts: number,
+		text: string,
+		explicitPhase?: PersistedOrchestratorCard["phase"],
+		persistToDisk = true,
+	): void {
 		const existing = this.persistedCards.get(ts)
 		const phase: PersistedOrchestratorCard["phase"] =
 			existing?.phase ??
+			explicitPhase ??
 			(this.status === "evaluating_prompt"
 				? "prompt"
 				: this.status === "evaluating_act" || this.isEvaluatingAct
 					? "act"
 					: "plan")
 		this.persistedCards.set(ts, { ts, phase, text })
-		this.persistCardsToDisk()
+		if (persistToDisk) {
+			this.persistCardsToDisk()
+		}
 		this.options.emitMessage({ ts, type: "say", say: "info", text, partial: false })
 		void this.options.postStateToWebview().catch(() => {})
 	}

@@ -697,8 +697,7 @@ export function buildSummaryRequest(options: {
 	fileOps: FileOperationSummary;
 }): string {
 	const parts: string[] = [
-		`Summarize this session for continuation. Be concise and factual.
-CRITICAL ANTI-LOOP RULE: If any command, package manager (e.g. chocolatey/choco/docker/zaproxy), or download URL repeatedly failed or was not recognized in the conversation, explicitly list that command/tool under "## Blocked" as UNAVAILABLE/FAILED and DO NOT suggest retrying or verifying it under "## Next". Instead, under "## Next", instruct the agent to use an alternative approach with already-installed local tools (e.g., Python scripts).
+		`Summarize this session concisely and factually for continuation. List any repeatedly failed or missing commands/tools under "## Blocked" as UNAVAILABLE—never suggest retrying them under "## Next"; propose an alternative using available tools instead.
 
 ## Goal
 One sentence: what is being built or fixed.
@@ -706,13 +705,13 @@ One sentence: what is being built or fixed.
 ## State
 - Done: completed steps
 - In Progress: current work
-- Blocked: blockers, unavailable tools/commands that failed, or open questions
+- Blocked: blockers, unavailable/failed tools, or open questions
 
 ## Highlights
-Key technical choices or notable findings (omit if none).
+Key decisions or findings (omit if none).
 
 ## Next
-Immediate next steps (must NOT repeat commands or tools that already failed).
+Immediate next steps (do not repeat failed tools/commands).
 
 ## Files
 Read: ${options.fileOps.readFiles.join(", ") || "none"}
