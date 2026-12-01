@@ -311,6 +311,7 @@ export {
 	getShellKind,
 	type ShellInvocation,
 	type ShellKind,
+	unwrapNestedPowerShellForInteractiveShell,
 } from "./parse/shell";
 export {
 	maskSecret,

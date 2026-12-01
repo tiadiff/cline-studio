@@ -16,13 +16,14 @@
  * Escape hatch for the user: set `CLINE_DISABLE_DESTRUCTIVE_GUARD=1`.
  */
 
+import * as path from "node:path";
 import type {
 	AgentBeforeToolContext,
 	AgentBeforeToolResult,
 	AgentExtension,
 } from "@cline/shared";
 import { DefaultToolNames } from "./constants";
-import { normalizeRunCommandsInput } from "./helpers";
+import { extractRunCommandsCwd, normalizeRunCommandsInput } from "./helpers";
 
 export const DESTRUCTIVE_COMMAND_GUARD_EXTENSION_NAME =
 	"core.destructive-command-guard";
@@ -44,6 +45,18 @@ const DELETE_COMMANDS = new Set([
 	"shred",
 	"srm",
 	"rimraf",
+]);
+
+/** Commands that move or rename paths (must not relocate protected directories such as .git). */
+const MOVE_RENAME_COMMANDS = new Set([
+	"mv",
+	"move",
+	"move-item",
+	"mi",
+	"ren",
+	"rename",
+	"rename-item",
+	"rni",
 ]);
 
 /** Exact (normalized) delete targets that are never acceptable. */
@@ -164,9 +177,27 @@ function matchesWorkspaceOrAncestor(target: string, cwd?: string): boolean {
 	return false;
 }
 
-export function findProtectedFileTarget(rawPath: string): string | undefined {
+/**
+ * Explicit transient Git lockfiles (e.g. `.git/index.lock`, `.git/HEAD.lock`,
+ * `.git/refs/heads/main.lock`) may be safely deleted when a crashed git process
+ * leaves a stale lock behind. Wildcards and traversal are never allowed.
+ */
+function isTransientGitLockfile(target: string): boolean {
+	if (!target || /[*?]/.test(target) || target.includes("..")) {
+		return false;
+	}
+	return /(^|\/)\.git\/(?:[^/]+\/)*[^/]+\.lock$/.test(target);
+}
+
+export function findProtectedFileTarget(
+	rawPath: string,
+	options: { allowTransientGitLockfile?: boolean } = {},
+): string | undefined {
 	const target = normalizeTarget(rawPath);
 	if (!target) {
+		return undefined;
+	}
+	if (options.allowTransientGitLockfile && isTransientGitLockfile(target)) {
 		return undefined;
 	}
 	for (const { re, label } of PROTECTED_TARGETS) {
@@ -186,26 +217,58 @@ function describeDeleteTarget(target: string, cwd?: string): string | undefined 
 	if (matchesWorkspaceOrAncestor(target, cwd)) {
 		return `deletion of \`${target}\` (workspace root or an ancestor folder)`;
 	}
-	const protectedHit = findProtectedFileTarget(target);
+	const protectedHit = findProtectedFileTarget(target, {
+		allowTransientGitLockfile: true,
+	});
 	if (protectedHit) {
 		return `deletion of ${protectedHit}`;
 	}
 	return undefined;
 }
 
+function describeMoveRenameTarget(target: string, cwd?: string): string | undefined {
+	for (const re of DANGEROUS_TARGETS) {
+		if (re.test(target)) {
+			return `moving/renaming \`${target}\` (root, home, drive, system folder, parent folder or the whole working directory)`;
+		}
+	}
+	if (matchesWorkspaceOrAncestor(target, cwd)) {
+		return `moving/renaming \`${target}\` (workspace root or an ancestor folder)`;
+	}
+	const protectedHit = findProtectedFileTarget(target);
+	if (protectedHit) {
+		return `moving/renaming ${protectedHit}`;
+	}
+	return undefined;
+}
+
 function checkDeleteSegment(tokens: string[], cwd?: string): string | undefined {
 	for (let i = 0; i < tokens.length; i++) {
-		if (!DELETE_COMMANDS.has(commandWord(tokens[i]))) {
+		const word = commandWord(tokens[i]);
+		if (DELETE_COMMANDS.has(word)) {
+			for (const raw of tokens.slice(i + 1)) {
+				for (const piece of raw.split(",")) {
+					if (!piece || isFlag(piece)) {
+						continue;
+					}
+					const hit = describeDeleteTarget(normalizeTarget(piece), cwd);
+					if (hit) {
+						return hit;
+					}
+				}
+			}
 			continue;
 		}
-		for (const raw of tokens.slice(i + 1)) {
-			for (const piece of raw.split(",")) {
-				if (!piece || isFlag(piece)) {
-					continue;
-				}
-				const hit = describeDeleteTarget(normalizeTarget(piece), cwd);
-				if (hit) {
-					return hit;
+		if (MOVE_RENAME_COMMANDS.has(word)) {
+			for (const raw of tokens.slice(i + 1)) {
+				for (const piece of raw.split(",")) {
+					if (!piece || isFlag(piece)) {
+						continue;
+					}
+					const hit = describeMoveRenameTarget(normalizeTarget(piece), cwd);
+					if (hit) {
+						return hit;
+					}
 				}
 			}
 		}
@@ -329,8 +392,15 @@ export function createDestructiveCommandGuardExtension(
 			return undefined;
 		}
 
+		const requestedCwd = extractRunCommandsCwd(context.input);
+		const effectiveCwd = requestedCwd
+			? options.cwd && !path.isAbsolute(requestedCwd)
+				? path.resolve(options.cwd, requestedCwd)
+				: requestedCwd
+			: options.cwd;
+
 		for (const command of commands) {
-			const blocked = findDestructiveCommand(command, options.cwd);
+			const blocked = findDestructiveCommand(command, effectiveCwd);
 			if (blocked) {
 				return {
 					skip: true,

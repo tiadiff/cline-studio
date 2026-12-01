@@ -51,7 +51,25 @@ export const MESSAGE_BUILDER_LIMIT_ENV = {
 	minOutdatedRewriteBytes: "CLINE_MESSAGE_BUILDER_MIN_OUTDATED_REWRITE_BYTES",
 } as const;
 const READ_TOOL_NAMES = new Set(["read", "read_files"]);
+const EDIT_TOOL_NAMES = new Set([
+	"editor",
+	"apply_patch",
+	"write_to_file",
+	"replace_in_file",
+]);
+const DECAYABLE_TOOL_NAMES = new Set([
+	"run_commands",
+	"execute_command",
+	"search_codebase",
+	"search_files",
+	"list_files",
+	"code_symbols",
+]);
+const DEFAULT_STALE_TOOL_RESULT_MIN_CHARS = 1_000;
+const DECAYED_TOOL_RESULT_PREVIEW_CHARS = 240;
 const OUTDATED_FILE_CONTENT = "[outdated - see the latest file content]";
+const OUTDATED_AFTER_EDIT_CONTENT =
+	"[outdated - file modified by a subsequent edit; re-read if needed]";
 const MISSING_TOOL_RESULT_TEXT =
 	"Tool execution was interrupted before a result was produced.";
 const TRUNCATE_MARKER_DEFAULT = (n: number) =>
@@ -93,6 +111,13 @@ export interface MessageBuilderOptions {
 	maxAssistantTextChars?: number;
 	maxAssistantToolMarkupChars?: number;
 	minOutdatedRewriteBytes?: number;
+	/**
+	 * When set to a positive integer, bulky `run_commands`/`search_codebase`/`list_files`/`code_symbols`
+	 * results older than this many messages become eligible for batched compaction alongside stale reads.
+	 */
+	staleToolResultAfterMessages?: number;
+	/** Minimum character size before an aged tool result is eligible for decay (default 1000). */
+	staleToolResultMinChars?: number;
 }
 
 export function getMessageBuilderOptionsFromEnv(
@@ -132,6 +157,12 @@ export class MessageBuilder {
 		string,
 		string
 	>();
+	private readonly editedPathsByToolUseIdCache = new Map<string, string[]>();
+	private readonly latestMutationMsgIndexByPathCache = new Map<
+		string,
+		number
+	>();
+	private readonly toolResultMsgIndexByIdCache = new Map<string, number>();
 	private readResultLocatorCache = new WeakMap<object, ReadLocator[]>();
 	private readonly maxToolResultChars: number;
 	private readonly maxFileContentChars: number;
@@ -141,9 +172,12 @@ export class MessageBuilder {
 	private readonly maxAssistantToolMarkupChars: number;
 	private readonly minOutdatedRewriteBytes: number;
 	private readonly maxReadResultChars: number;
+	private readonly staleToolResultAfterMessages: number | undefined;
+	private readonly staleToolResultMinChars: number;
 	// Sticky rewrite decisions. Kept across resetIndexes because production
 	// rebuilds fresh Message objects; entries are revalidated/pruned per build.
 	private readonly committedOutdatedRewrites = new Map<string, Set<string>>();
+	private readonly committedDecayedToolResults = new Set<string>();
 
 	constructor(options: MessageBuilderOptions = {}) {
 		this.getToolResultRecovery = options.getToolResultRecovery;
@@ -172,6 +206,16 @@ export class MessageBuilder {
 			options.minOutdatedRewriteBytes,
 			DEFAULT_MIN_OUTDATED_REWRITE_BYTES,
 		);
+		this.staleToolResultAfterMessages =
+			typeof options.staleToolResultAfterMessages === "number" &&
+			Number.isFinite(options.staleToolResultAfterMessages) &&
+			options.staleToolResultAfterMessages > 0
+				? Math.floor(options.staleToolResultAfterMessages)
+				: undefined;
+		this.staleToolResultMinChars = normalizePositiveLimit(
+			options.staleToolResultMinChars,
+			DEFAULT_STALE_TOOL_RESULT_MIN_CHARS,
+		);
 		// Read tools bound their own output (line and character caps plus a
 		// paging footer), so by default their results get the file-content cap
 		// rather than the tool-result cap. A tool-result cap that was set
@@ -191,6 +235,7 @@ export class MessageBuilder {
 	resetConversationState(): void {
 		this.resetIndexes();
 		this.committedOutdatedRewrites.clear();
+		this.committedDecayedToolResults.clear();
 	}
 
 	buildForApi(messages: Message[]): Message[] {
@@ -283,6 +328,19 @@ export class MessageBuilder {
 			...block,
 			name: toolName ?? block.name,
 		});
+		if (
+			this.isDecayableTool(toolName) &&
+			this.committedDecayedToolResults.has(block.tool_use_id)
+		) {
+			const decayed = this.formatDecayedToolResult(
+				block.content,
+				toolName ?? "tool",
+				recovery?.uri,
+			);
+			if (decayed !== undefined) {
+				return { ...block, content: decayed };
+			}
+		}
 		if (recovery) {
 			const { text, images } = prepareToolResultPreview(block.content);
 			if (typeof text === "string" && text.length > this.maxToolResultChars) {
@@ -317,7 +375,20 @@ export class MessageBuilder {
 						this.isOutdatedReadLocator(locator, block.tool_use_id),
 				);
 				if (outdated.length > 0) {
-					nextContent = this.replaceOutdatedReadContent(nextContent, outdated);
+					const editOnlyKeys = new Set(
+						outdated
+							.filter(
+								(locator) =>
+									this.isReadOutdatedByEdit(locator, block.tool_use_id) &&
+									!this.isReadSupersededByNewerRead(locator, block.tool_use_id),
+							)
+							.map((locator) => this.toReadLocatorKey(locator)),
+					);
+					nextContent = this.replaceOutdatedReadContent(
+						nextContent,
+						outdated,
+						editOnlyKeys,
+					);
 				}
 			}
 		}
@@ -365,9 +436,34 @@ export class MessageBuilder {
 						if (locators.length > 0) {
 							this.readLocatorsByToolUseIdCache.set(block.id, locators);
 						}
+					} else if (this.isEditTool(normalizedName)) {
+						const editedPaths = this.extractEditedPathsFromToolInput(
+							normalizedName,
+							block.input,
+						);
+						if (editedPaths.length > 0) {
+							this.editedPathsByToolUseIdCache.set(block.id, editedPaths);
+						}
 					}
 				} else if (block.type === "tool_result") {
+					this.toolResultMsgIndexByIdCache.set(block.tool_use_id, i);
 					const toolName = this.resolveToolName(block);
+					if (this.isEditTool(toolName)) {
+						if (!this.isFailedToolResult(block)) {
+							const editedPaths = this.getEditedPathsForToolResult(block);
+							for (const editedPath of editedPaths) {
+								const normalizedEdited = normalizeTrackedPath(editedPath);
+								this.latestMutationMsgIndexByPathCache.set(normalizedEdited, i);
+								// A pre-edit full read can no longer satisfy post-edit slice reads.
+								for (const cachedPath of this.latestFullContentOwnerByPathCache.keys()) {
+									if (normalizeTrackedPath(cachedPath) === normalizedEdited) {
+										this.latestFullContentOwnerByPathCache.delete(cachedPath);
+									}
+								}
+							}
+						}
+						continue;
+					}
 					if (!this.isReadTool(toolName) || block.is_error === true) {
 						continue;
 					}
@@ -392,22 +488,46 @@ export class MessageBuilder {
 			messages.length > 0 ? messages[messages.length - 1] : undefined;
 	}
 
-	/** Commits pending stale-read rewrites once reclaimable bytes cross the threshold. */
+	/** Commits pending stale-read rewrites and aged tool-result decay once reclaimable bytes cross the threshold. */
 	private commitOutdatedRewrites(messages: Message[]): void {
 		const pending = new Map<string, Set<string>>();
+		const pendingDecayIds = new Set<string>();
 		const seenToolUseIds = new Set<string>();
+		const seenDecayableToolUseIds = new Set<string>();
 		let pendingBytes = 0;
+		const decayCutoffIndex =
+			this.staleToolResultAfterMessages !== undefined
+				? messages.length - 1 - this.staleToolResultAfterMessages
+				: -1;
 
-		for (const message of messages) {
+		for (let msgIndex = 0; msgIndex < messages.length; msgIndex++) {
+			const message = messages[msgIndex];
 			if (!Array.isArray(message.content)) {
 				continue;
 			}
 			for (const block of message.content) {
-				if (block.type !== "tool_result" || block.is_error === true) {
+				if (block.type !== "tool_result") {
 					continue;
 				}
 				const toolName = this.resolveToolName(block);
-				if (!this.isReadTool(toolName)) {
+
+				if (
+					decayCutoffIndex >= 0 &&
+					msgIndex <= decayCutoffIndex &&
+					this.isDecayableTool(toolName)
+				) {
+					seenDecayableToolUseIds.add(block.tool_use_id);
+					if (!this.committedDecayedToolResults.has(block.tool_use_id)) {
+						const reclaimBytes = this.estimateDecayReclaimBytes(block.content);
+						if (reclaimBytes > 0) {
+							pendingDecayIds.add(block.tool_use_id);
+							pendingBytes += reclaimBytes;
+						}
+					}
+					continue;
+				}
+
+				if (block.is_error === true || !this.isReadTool(toolName)) {
 					continue;
 				}
 				seenToolUseIds.add(block.tool_use_id);
@@ -460,8 +580,16 @@ export class MessageBuilder {
 				this.committedOutdatedRewrites.delete(toolUseId);
 			}
 		}
+		for (const toolUseId of this.committedDecayedToolResults) {
+			if (!seenDecayableToolUseIds.has(toolUseId)) {
+				this.committedDecayedToolResults.delete(toolUseId);
+			}
+		}
 
-		if (pending.size === 0 || pendingBytes < this.minOutdatedRewriteBytes) {
+		if (
+			(pending.size === 0 && pendingDecayIds.size === 0) ||
+			pendingBytes < this.minOutdatedRewriteBytes
+		) {
 			return;
 		}
 
@@ -474,6 +602,9 @@ export class MessageBuilder {
 			for (const key of keys) {
 				committed.add(key);
 			}
+		}
+		for (const toolUseId of pendingDecayIds) {
+			this.committedDecayedToolResults.add(toolUseId);
 		}
 	}
 
@@ -783,6 +914,9 @@ export class MessageBuilder {
 		this.readLocatorsByToolUseIdCache.clear();
 		this.latestReadToolUseByLocatorCache.clear();
 		this.latestFullContentOwnerByPathCache.clear();
+		this.editedPathsByToolUseIdCache.clear();
+		this.latestMutationMsgIndexByPathCache.clear();
+		this.toolResultMsgIndexByIdCache.clear();
 		this.readResultLocatorCache = new WeakMap<object, ReadLocator[]>();
 	}
 
@@ -960,7 +1094,7 @@ export class MessageBuilder {
 		return locator.startLine == null && locator.endLine == null;
 	}
 
-	private isOutdatedReadLocator(
+	private isReadSupersededByNewerRead(
 		locator: ReadLocator,
 		toolUseId: string,
 	): boolean {
@@ -975,17 +1109,49 @@ export class MessageBuilder {
 		);
 	}
 
+	private isReadOutdatedByEdit(
+		locator: ReadLocator,
+		toolUseId: string,
+	): boolean {
+		const editMsgIdx = this.latestMutationMsgIndexByPathCache.get(
+			normalizeTrackedPath(locator.path),
+		);
+		const readMsgIdx = this.toolResultMsgIndexByIdCache.get(toolUseId);
+		return (
+			editMsgIdx !== undefined &&
+			readMsgIdx !== undefined &&
+			editMsgIdx > readMsgIdx
+		);
+	}
+
+	private isOutdatedReadLocator(
+		locator: ReadLocator,
+		toolUseId: string,
+	): boolean {
+		return (
+			this.isReadSupersededByNewerRead(locator, toolUseId) ||
+			this.isReadOutdatedByEdit(locator, toolUseId)
+		);
+	}
+
 	private replaceOutdatedReadContent(
 		content: ToolResultContent["content"],
 		outdated: ReadLocator[],
+		editOnlyKeys: ReadonlySet<string> = new Set(),
 	): ToolResultContent["content"] {
 		const outdatedKeys = new Set(outdated.map((l) => this.toReadLocatorKey(l)));
 		const outdatedPaths = new Set(outdated.map((l) => l.path));
+		const allEditOnly =
+			outdatedKeys.size > 0 &&
+			Array.from(outdatedKeys).every((key) => editOnlyKeys.has(key));
+		const fallbackPlaceholder = allEditOnly
+			? OUTDATED_AFTER_EDIT_CONTENT
+			: OUTDATED_FILE_CONTENT;
 
 		if (typeof content === "string") {
 			return (
-				this.replaceOutdatedInString(content, outdatedKeys) ??
-				OUTDATED_FILE_CONTENT
+				this.replaceOutdatedInString(content, outdatedKeys, editOnlyKeys) ??
+				fallbackPlaceholder
 			);
 		}
 
@@ -1005,7 +1171,17 @@ export class MessageBuilder {
 				if (!outdatedPaths.has(entry.path)) {
 					return entry;
 				}
-				return { ...entry, content: OUTDATED_FILE_CONTENT };
+				const fileKey = this.toReadLocatorKey({
+					path: entry.path,
+					startLine: null,
+					endLine: null,
+				});
+				return {
+					...entry,
+					content: editOnlyKeys.has(fileKey)
+						? OUTDATED_AFTER_EDIT_CONTENT
+						: OUTDATED_FILE_CONTENT,
+				};
 			}
 			if (entry.type === "image") {
 				if (pendingImageReplacements === 0) {
@@ -1014,21 +1190,26 @@ export class MessageBuilder {
 				pendingImageReplacements -= 1;
 				return {
 					type: "text",
-					text: OUTDATED_FILE_CONTENT,
+					text: fallbackPlaceholder,
 				} satisfies TextContent;
 			}
 			if (isStructuredToolResultEntry(entry)) {
 				return this.replaceOutdatedReadEntry(
 					entry,
 					outdatedKeys,
+					editOnlyKeys,
 				) as typeof entry;
 			}
 			if (entry.type !== "text") {
 				return entry;
 			}
-			const replaced = this.replaceOutdatedInString(entry.text, outdatedKeys);
+			const replaced = this.replaceOutdatedInString(
+				entry.text,
+				outdatedKeys,
+				editOnlyKeys,
+			);
 			if (replaced === null) {
-				return { ...entry, text: OUTDATED_FILE_CONTENT };
+				return { ...entry, text: fallbackPlaceholder };
 			}
 			return replaced === entry.text ? entry : { ...entry, text: replaced };
 		});
@@ -1071,6 +1252,7 @@ export class MessageBuilder {
 	private replaceOutdatedInString(
 		text: string,
 		outdatedKeys: Set<string>,
+		editOnlyKeys: ReadonlySet<string> = new Set(),
 	): string | null {
 		let parsed: unknown;
 		try {
@@ -1080,36 +1262,198 @@ export class MessageBuilder {
 		}
 		const replaced = Array.isArray(parsed)
 			? parsed.map((entry) =>
-					this.replaceOutdatedReadEntry(entry, outdatedKeys),
+					this.replaceOutdatedReadEntry(entry, outdatedKeys, editOnlyKeys),
 				)
-			: this.replaceOutdatedReadEntry(parsed, outdatedKeys);
+			: this.replaceOutdatedReadEntry(parsed, outdatedKeys, editOnlyKeys);
 		return JSON.stringify(replaced);
 	}
 
 	private replaceOutdatedReadEntry(
 		entry: unknown,
 		outdatedKeys: Set<string>,
+		editOnlyKeys: ReadonlySet<string> = new Set(),
 	): unknown {
 		if (!entry || typeof entry !== "object") {
 			return entry;
 		}
 		const locator = this.extractLocatorFromResultEntry(entry);
-		if (!locator || !outdatedKeys.has(this.toReadLocatorKey(locator))) {
+		if (!locator) {
 			return entry;
 		}
+		const key = this.toReadLocatorKey(locator);
+		if (!outdatedKeys.has(key)) {
+			return entry;
+		}
+		const placeholder = editOnlyKeys.has(key)
+			? OUTDATED_AFTER_EDIT_CONTENT
+			: OUTDATED_FILE_CONTENT;
 		const record = { ...(entry as Record<string, unknown>) };
 		if (typeof record.result === "string") {
-			record.result = OUTDATED_FILE_CONTENT;
+			record.result = placeholder;
 		} else if (typeof record.content === "string") {
-			record.content = OUTDATED_FILE_CONTENT;
+			record.content = placeholder;
 		} else {
-			record.result = OUTDATED_FILE_CONTENT;
+			record.result = placeholder;
 		}
 		return record;
 	}
 
 	private isReadTool(toolName: string | undefined): boolean {
 		return !!toolName && READ_TOOL_NAMES.has(toolName);
+	}
+
+	private isEditTool(toolName: string | undefined): boolean {
+		return !!toolName && EDIT_TOOL_NAMES.has(toolName);
+	}
+
+	private isDecayableTool(toolName: string | undefined): boolean {
+		return !!toolName && DECAYABLE_TOOL_NAMES.has(toolName);
+	}
+
+	private extractEditedPathsFromToolInput(
+		toolName: string,
+		input: unknown,
+	): string[] {
+		if (toolName === "apply_patch") {
+			const patchText =
+				typeof input === "string"
+					? input
+					: input &&
+							typeof input === "object" &&
+							typeof (input as { input?: unknown }).input === "string"
+						? (input as { input: string }).input
+						: "";
+			if (!patchText) {
+				return [];
+			}
+			const paths = new Set<string>();
+			const headerRe =
+				/^\*\*\*\s+(?:(?:Update|Add|Delete)\s+File|Move\s+to):\s*(.+)$/gm;
+			let match = headerRe.exec(patchText);
+			while (match !== null) {
+				const trimmed = match[1]?.trim();
+				if (trimmed) {
+					paths.add(trimmed);
+				}
+				match = headerRe.exec(patchText);
+			}
+			return Array.from(paths);
+		}
+		if (!input || typeof input !== "object") {
+			return [];
+		}
+		const p = this.extractPath(input as Record<string, unknown>);
+		return p ? [p] : [];
+	}
+
+	private getEditedPathsForToolResult(block: ToolResultContent): string[] {
+		const cached = this.editedPathsByToolUseIdCache.get(block.tool_use_id);
+		if (cached && cached.length > 0) {
+			return cached;
+		}
+		const raw =
+			typeof block.content === "string"
+				? block.content
+				: block.content
+						.map((c) => (c.type === "text" ? c.text : ""))
+						.join("\n");
+		try {
+			const parsed = JSON.parse(raw) as { query?: unknown };
+			if (typeof parsed?.query === "string") {
+				const colonIdx = parsed.query.indexOf(":");
+				if (
+					colonIdx > 0 &&
+					(parsed.query.startsWith("edit:") ||
+						parsed.query.startsWith("insert:"))
+				) {
+					const extracted = parsed.query.slice(colonIdx + 1).trim();
+					if (extracted) {
+						return [extracted];
+					}
+				}
+			}
+		} catch {
+			// ignore non-JSON results
+		}
+		return [];
+	}
+
+	private isFailedToolResult(block: ToolResultContent): boolean {
+		if (block.is_error === true) {
+			return true;
+		}
+		const checkObj = (val: unknown): boolean => {
+			if (!val || typeof val !== "object") return false;
+			if (Array.isArray(val)) {
+				return val.length > 0 && val.every((item) => checkObj(item));
+			}
+			return (val as { success?: unknown }).success === false;
+		};
+		if (typeof block.content === "string") {
+			try {
+				return checkObj(JSON.parse(block.content));
+			} catch {
+				return false;
+			}
+		}
+		for (const entry of block.content) {
+			if (isStructuredToolResultEntry(entry) && checkObj(entry)) {
+				return true;
+			}
+			if (entry.type === "text") {
+				try {
+					if (checkObj(JSON.parse(entry.text))) {
+						return true;
+					}
+				} catch {
+					// ignore non-JSON
+				}
+			}
+		}
+		return false;
+	}
+
+	private estimateDecayReclaimBytes(
+		content: ToolResultContent["content"],
+	): number {
+		const { text, images } = prepareToolResultPreview(content);
+		if (images.length > 0 || typeof text !== "string") {
+			return 0;
+		}
+		const bounded = this.truncateMiddle(text, this.maxToolResultChars);
+		if (bounded.length < this.staleToolResultMinChars) {
+			return 0;
+		}
+		return Math.max(
+			0,
+			utf8ByteLength(bounded) - DECAYED_TOOL_RESULT_PREVIEW_CHARS - 120,
+		);
+	}
+
+	private formatDecayedToolResult(
+		content: ToolResultContent["content"],
+		toolName: string,
+		cacheUri?: string,
+	): ToolResultContent["content"] | undefined {
+		const { text, images } = prepareToolResultPreview(content);
+		if (images.length > 0 || typeof text !== "string") {
+			return undefined;
+		}
+		if (text.length < this.staleToolResultMinChars) {
+			return undefined;
+		}
+		const preview = truncateMiddleByChars(
+			text.trim(),
+			DECAYED_TOOL_RESULT_PREVIEW_CHARS,
+			(omitted) => ` ...[${omitted} chars omitted]... `,
+		);
+		const uriNote = cacheUri
+			? ` Full output cached at ${cacheUri} (use read_files if needed).`
+			: " Re-run if full details are needed.";
+		const compacted = `[compacted old ${toolName} output (${text.length} chars).${uriNote}]\n${preview}`;
+		return typeof content === "string"
+			? compacted
+			: [{ type: "text", text: compacted } satisfies TextContent];
 	}
 
 	/**
@@ -1802,6 +2146,17 @@ function collectNestedStringCandidates(
 			}
 		}
 	}
+}
+
+function normalizeTrackedPath(rawPath: string): string {
+	let normalized = rawPath.trim().replaceAll("\\", "/");
+	if (normalized.length > 1 && normalized.endsWith("/")) {
+		normalized = normalized.replace(/\/+$/, "");
+	}
+	if (/^[a-zA-Z]:\//.test(normalized)) {
+		return normalized.toLowerCase();
+	}
+	return normalized;
 }
 
 function deepCloneJsonLike(value: unknown): unknown {

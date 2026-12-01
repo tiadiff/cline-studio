@@ -20,7 +20,7 @@ import {
 	type StructuredCommandInput,
 	truncateCommandOutput,
 } from "@cline/core"
-import type { AgentTool } from "@cline/shared"
+import { type AgentTool, unwrapNestedPowerShellForInteractiveShell } from "@cline/shared"
 import { TerminalUserInterventionAction, telemetryService } from "@services/telemetry"
 import { ClineTempManager } from "@services/temp"
 import * as fs from "fs"
@@ -227,8 +227,10 @@ export async function executeForeground(
 	abortSignal?: AbortSignal,
 	foregroundCommands?: SdkForegroundCommandCoordinator,
 	terminalProfileId?: string,
+	shell?: string,
 ): Promise<string> {
-	const terminalCommand = formatCommandForTerminal(command)
+	const rawTerminalCommand = formatCommandForTerminal(command)
+	const terminalCommand = shell ? unwrapNestedPowerShellForInteractiveShell(rawTerminalCommand, shell) : rawTerminalCommand
 
 	// "Proceed While Running": register a per-invocation handle so the user can
 	// detach this command. If they do not act, automatically detach after 300
@@ -602,6 +604,7 @@ function createVscodeShellExecutor(options: VscodeRunCommandsToolOptions, state:
 			context.signal,
 			options.foregroundCommands,
 			profileId,
+			shell,
 		)
 	}
 }

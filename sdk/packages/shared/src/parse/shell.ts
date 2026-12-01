@@ -335,6 +335,65 @@ function selectNestedExecutable(
 	return requested;
 }
 
+/**
+ * Unwrap redundant nested `powershell|pwsh [-NoProfile|-NonInteractive|-NoLogo] -Command|-c "<script>"`
+ * wrappers when executing inside an interactive PowerShell terminal (e.g. VS Code foreground mode).
+ *
+ * Unlike `parseNestedPowerShellCommand` (which requires `-NoProfile` for headless bootstrap parity),
+ * an interactive terminal already has the user's profile loaded, so omitting `-NoProfile` or passing
+ * `-c` still produces an unnecessary nested shell process that breaks `$` variable interpolation
+ * and double-quote escaping. Only unwraps same-edition (or bare powershell/pwsh) standalone wrappers
+ * carrying a single complete quoted script; cross-edition paths or extra flags are left untouched.
+ */
+export function unwrapNestedPowerShellForInteractiveShell(
+	command: string,
+	shell: string,
+): string {
+	const outerEdition = getPowerShellEdition(shell);
+	if (!outerEdition) {
+		return command;
+	}
+	let current = command;
+	for (let depth = 0; depth < 4; depth++) {
+		const head =
+			/^[ \t]*(?:&[ \t]*(?:"([^"$`]*)"|'((?:[^']|'')*)')|(?:&[ \t]*)?([^\s$`"';&|<>(){}#@,]+))[ \t]+([\S\s]*)$/.exec(
+				current,
+			);
+		if (!head) break;
+		const executable = head[1] ?? head[2]?.replaceAll("''", "'") ?? head[3];
+		const innerEdition = getPowerShellEdition(executable);
+		if (!innerEdition) break;
+		// Preserve explicit path-qualified cross-edition invocations (e.g. calling pwsh.exe from powershell.exe by full path).
+		const hasPathSep = /[\\/:]/.test(executable);
+		if (hasPathSep && innerEdition !== outerEdition) break;
+
+		let rest = head[4];
+		let unwrapped: string | undefined;
+		for (;;) {
+			const flag = /^(-[^\s=]+)[ \t]*([\S\s]*)$/.exec(rest);
+			if (!flag) break;
+			const name = flag[1].toLowerCase();
+			if (name === "-command" || name === "-c") {
+				unwrapped = splitNestedCommandToScript(flag[2], outerEdition);
+				break;
+			}
+			if (name === "-executionpolicy" || name === "-ep") {
+				const epVal = /^([^\s]+)[ \t]*([\S\s]*)$/.exec(flag[2]);
+				if (!epVal) break;
+				rest = epVal[2];
+				continue;
+			}
+			if (!NESTED_POWERSHELL_UNWRAPPABLE_FLAGS.has(name)) {
+				break;
+			}
+			rest = flag[2];
+		}
+		if (!unwrapped) break;
+		current = unwrapped;
+	}
+	return current;
+}
+
 export function getShellInvocation(
 	shell: string,
 	command: string,

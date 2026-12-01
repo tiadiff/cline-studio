@@ -69,6 +69,169 @@ function countOccurrences(content: string, needle: string): number {
 	return content.split(needle).length - 1;
 }
 
+const MAX_CLOSEST_HINT_LINES = 6;
+const MAX_CLOSEST_HINT_CHARS = 500;
+const MIN_SIMILARITY_HINT_SCORE = 0.35;
+
+function findOccurrenceLines(
+	content: string,
+	needle: string,
+	maxMatches = 5,
+): number[] {
+	if (needle.length === 0) return [];
+	const lineNumbers: number[] = [];
+	let searchFrom = 0;
+	let currentLine = 1;
+	let countedUpTo = 0;
+
+	while (lineNumbers.length < maxMatches) {
+		const idx = content.indexOf(needle, searchFrom);
+		if (idx === -1) break;
+		for (let i = countedUpTo; i < idx; i++) {
+			if (content[i] === "\n") currentLine++;
+		}
+		countedUpTo = idx;
+		lineNumbers.push(currentLine);
+		searchFrom = idx + needle.length;
+	}
+	return lineNumbers;
+}
+
+function tokenizeForSimilarity(line: string): Set<string> {
+	const tokens = line.toLowerCase().match(/[a-z0-9_]+/g);
+	return new Set(tokens ?? []);
+}
+
+function lineSimilarity(a: string, b: string): number {
+	const ta = a.trim();
+	const tb = b.trim();
+	if (!ta || !tb) return 0;
+	if (ta === tb) return 1;
+	if (tb.includes(ta) || ta.includes(tb)) {
+		return Math.min(ta.length, tb.length) / Math.max(ta.length, tb.length);
+	}
+	const setA = tokenizeForSimilarity(ta);
+	const setB = tokenizeForSimilarity(tb);
+	if (setA.size === 0 || setB.size === 0) return 0;
+	let shared = 0;
+	for (const tok of setA) {
+		if (setB.has(tok)) shared++;
+	}
+	return shared / (setA.size + setB.size - shared);
+}
+
+function formatHintSnippet(
+	fileLines: string[],
+	startZero: number,
+	endExclusiveZero: number,
+	note?: string,
+): string {
+	const clampedStart = Math.max(0, startZero);
+	const clampedEnd = Math.min(
+		fileLines.length,
+		clampedStart + MAX_CLOSEST_HINT_LINES,
+		endExclusiveZero,
+	);
+	const rendered: string[] = [];
+	let totalChars = 0;
+	for (let i = clampedStart; i < clampedEnd; i++) {
+		const lineStr = `L${i + 1}: ${fileLines[i]}`;
+		if (
+			rendered.length > 0 &&
+			totalChars + lineStr.length + 1 > MAX_CLOSEST_HINT_CHARS
+		) {
+			break;
+		}
+		rendered.push(lineStr);
+		totalChars += lineStr.length + 1;
+	}
+	const headerSuffix = note ? ` (${note})` : "";
+	const rangeLabel =
+		rendered.length > 1
+			? `lines ${clampedStart + 1}-${clampedStart + rendered.length}`
+			: `line ${clampedStart + 1}`;
+	return `Closest match in file (${rangeLabel}${headerSuffix}):\n${rendered.join("\n")}`;
+}
+
+/**
+ * Finds the closest matching lines in `content` when an exact `old_text` match fails.
+ * Pass 1 checks whitespace-trimmed exact line sequences (catches indentation mismatches);
+ * Pass 2 falls back to token/substring similarity over non-empty needle lines.
+ */
+function findClosestMatchHint(
+	content: string,
+	needle: string,
+): string | undefined {
+	const fileLines = content.split(/\r\n|\n/);
+	const needleLines = needle.split(/\r\n|\n/);
+	const trimmedNeedle = needleLines.map((l) => l.trim());
+	const nonEmptyNeedle = trimmedNeedle.filter((l) => l.length > 0);
+	if (fileLines.length === 0 || nonEmptyNeedle.length === 0) {
+		return undefined;
+	}
+
+	// Pass 1: exact trimmed line-sequence match (indentation/trailing-whitespace mismatch).
+	if (needleLines.length <= fileLines.length) {
+		for (let i = 0; i <= fileLines.length - needleLines.length; i++) {
+			let allMatch = true;
+			for (let j = 0; j < needleLines.length; j++) {
+				if (fileLines[i + j].trim() !== trimmedNeedle[j]) {
+					allMatch = false;
+					break;
+				}
+			}
+			if (allMatch) {
+				return formatHintSnippet(
+					fileLines,
+					i,
+					i + needleLines.length,
+					"indentation/whitespace differs",
+				);
+			}
+		}
+	}
+
+	// Pass 2: anchor on up to 3 distinctive non-empty lines from needle and score windows.
+	const anchor = nonEmptyNeedle.reduce(
+		(best, cur) => (cur.length > best.length ? cur : best),
+		nonEmptyNeedle[0],
+	);
+	const sampleNeedles = nonEmptyNeedle.slice(0, 4);
+	let bestScore = 0;
+	let bestStart = -1;
+	const windowLen = Math.min(MAX_CLOSEST_HINT_LINES, Math.max(1, needleLines.length));
+
+	for (let i = 0; i < fileLines.length; i++) {
+		const anchorScore = lineSimilarity(anchor, fileLines[i]);
+		if (anchorScore < 0.25) continue;
+		const winStart = Math.max(0, i - Math.floor(windowLen / 2));
+		const winEnd = Math.min(fileLines.length, winStart + windowLen);
+		let sum = 0;
+		for (const nl of sampleNeedles) {
+			let bestLine = 0;
+			for (let k = winStart; k < winEnd; k++) {
+				const s = lineSimilarity(nl, fileLines[k]);
+				if (s > bestLine) bestLine = s;
+			}
+			sum += bestLine;
+		}
+		const avgScore = sum / sampleNeedles.length;
+		if (avgScore > bestScore) {
+			bestScore = avgScore;
+			bestStart = winStart;
+		}
+	}
+
+	if (bestStart === -1 || bestScore < MIN_SIMILARITY_HINT_SCORE) {
+		return undefined;
+	}
+	return formatHintSnippet(
+		fileLines,
+		Math.max(0, bestStart - 1),
+		bestStart + windowLen + 1,
+	);
+}
+
 // Reads produced via readline strip "\r", so models emit LF-only text even
 // for CRLF files; edits must be normalized to the file's own EOL (see
 // ./line-endings) or they create mixed line endings and break subsequent
@@ -165,6 +328,7 @@ async function replaceInFile(
 	newStr: string | null | undefined,
 	encoding: BufferEncoding,
 	maxDiffLines: number,
+	replaceAll = false,
 ): Promise<string> {
 	const content = await fs.readFile(filePath, encoding);
 	const eol = detectLineEnding(content);
@@ -178,22 +342,36 @@ async function replaceInFile(
 	const occurrences = countOccurrences(content, normalizedOldStr);
 
 	if (occurrences === 0) {
-		throw new Error(`No replacement performed: text not found in ${filePath}.`);
-	}
-
-	if (occurrences > 1) {
+		const hint = findClosestMatchHint(content, normalizedOldStr);
+		const hintSuffix = hint ? `\n${hint}` : "";
 		throw new Error(
-			`No replacement performed: multiple occurrences of text found in ${filePath}.`,
+			`No replacement performed: text not found in ${filePath}.${hintSuffix}`,
 		);
 	}
 
-	// Replacer function so "$"-sequences in new_text ($&, $', $`, $$, $n)
-	// are inserted literally instead of being expanded by String.replace.
-	const updated = content.replace(normalizedOldStr, () => normalizedNewStr);
+	if (occurrences > 1 && !replaceAll) {
+		const matchLines = findOccurrenceLines(content, normalizedOldStr);
+		const linesNote =
+			matchLines.length > 0
+				? ` Matches at line(s) ${matchLines.join(", ")}${occurrences > matchLines.length ? ", ..." : ""}. Add surrounding context or set replace_all=true.`
+				: " Add surrounding context or set replace_all=true.";
+		throw new Error(
+			`No replacement performed: multiple occurrences of text found in ${filePath}.${linesNote}`,
+		);
+	}
+
+	// Avoid String.replace "$"-sequence expansion ($&, $', $`, $$, $n).
+	const updated = replaceAll
+		? content.split(normalizedOldStr).join(normalizedNewStr)
+		: content.replace(normalizedOldStr, () => normalizedNewStr);
 	await fs.writeFile(filePath, updated, { encoding });
 
 	const diff = createLineDiff(content, updated, maxDiffLines);
-	return `Edited ${filePath}\n${diff}`;
+	const countSuffix =
+		replaceAll && occurrences > 1
+			? ` (replaced ${occurrences} occurrences)`
+			: "";
+	return `Edited ${filePath}${countSuffix}\n${diff}`;
 }
 
 async function insertInFile(
@@ -268,6 +446,7 @@ export function createEditorExecutor(
 			input.new_text,
 			encoding,
 			maxDiffLines,
+			input.replace_all === true,
 		);
 	};
 }

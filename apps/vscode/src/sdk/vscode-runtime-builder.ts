@@ -6,6 +6,7 @@ import { filterMcpToolsByConfig } from "@/services/mcp/schemas"
 import { resolveMcpServerTimeoutMs } from "@/services/mcp/timeout"
 import { Logger } from "@/shared/services/Logger"
 import type { SdkForegroundCommandCoordinator } from "./sdk-foreground-command-coordinator"
+import { createVscodeCodeSymbolsTool } from "./vscode-code-symbols-tool"
 import { createVscodeListFilesTool } from "./vscode-list-files-tool"
 import { createVscodeRunCommandsTool, VSCODE_FOREGROUND_RUN_COMMANDS_TIMEOUT_MS } from "./vscode-run-commands-tool"
 
@@ -113,10 +114,14 @@ export async function createVscodeExtraTools(mcpHub: McpHub, options: VscodeExtr
 	// No completion tool is exposed: the agent simply ends its turn with a text
 	// response, and the turn-end inference in message-translator.ts styles that
 	// final text as the completion feedback row.
+	const workspaceCwd = options.cwd ?? process.cwd()
 	const tools: AgentTool[] = [
 		...mcpTools.flat(),
 		createVscodeListFilesTool({
-			cwd: options.cwd ?? process.cwd(),
+			cwd: workspaceCwd,
+		}),
+		createVscodeCodeSymbolsTool({
+			cwd: workspaceCwd,
 		}),
 	]
 

@@ -4,6 +4,7 @@ import {
 	getShellArgs,
 	getShellInvocation,
 	getShellKind,
+	unwrapNestedPowerShellForInteractiveShell,
 } from "./shell";
 
 describe("shell helpers", () => {
@@ -510,5 +511,39 @@ describe("shell helpers", () => {
 		expect(getShellKind("/bin/bash")).toBe("posix");
 		expect(getShellKind("/bin/zsh")).toBe("posix");
 		expect(getShellKind("C:\\Program Files\\Git\\bin\\bash.exe")).toBe("posix");
+	});
+
+	it("unwraps nested powershell/pwsh -Command wrappers for interactive PowerShell terminals", () => {
+		expect(
+			unwrapNestedPowerShellForInteractiveShell(
+				'pwsh.exe -NoProfile -Command "git status; Write-Output $_"',
+				"C:\\Program Files\\PowerShell\\7\\pwsh.exe",
+			),
+		).toBe("git status; Write-Output $_");
+		expect(
+			unwrapNestedPowerShellForInteractiveShell(
+				"powershell -c 'Get-ChildItem | Where-Object { $_.Name }'",
+				"powershell.exe",
+			),
+		).toBe("Get-ChildItem | Where-Object { $_.Name }");
+		expect(
+			unwrapNestedPowerShellForInteractiveShell(
+				'pwsh -ExecutionPolicy Bypass -Command "echo hi"',
+				"pwsh.exe",
+			),
+		).toBe("echo hi");
+		// Leaves non-PowerShell outer shells and multi-statement commands untouched.
+		expect(
+			unwrapNestedPowerShellForInteractiveShell(
+				'pwsh -Command "echo hi"',
+				"/bin/bash",
+			),
+		).toBe('pwsh -Command "echo hi"');
+		expect(
+			unwrapNestedPowerShellForInteractiveShell(
+				'pwsh -Command "echo 1"; echo 2',
+				"pwsh.exe",
+			),
+		).toBe('pwsh -Command "echo 1"; echo 2');
 	});
 });

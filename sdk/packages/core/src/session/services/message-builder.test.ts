@@ -2378,4 +2378,192 @@ describe("MessageBuilder read-result cap", () => {
 
 		expect(sent).toBe(TOOL_CAPPED_READ);
 	});
+
+	it("marks earlier read_files outdated after a successful editor edit, but preserves reads after failed edits or post-edit reads", () => {
+		const builder = new MessageBuilder({ minOutdatedRewriteBytes: 0 });
+		const bigBody = "const v = 1;\n".repeat(400);
+		const messages: Message[] = [
+			{
+				role: "assistant",
+				content: [
+					{
+						type: "tool_use",
+						id: "read_before",
+						name: "read_files",
+						input: { files: [{ path: "C:\\LocalAI\\src\\app.ts" }] },
+					},
+				],
+			},
+			{
+				role: "user",
+				content: [
+					{
+						type: "tool_result",
+						tool_use_id: "read_before",
+						name: "read_files",
+						content: JSON.stringify([
+							{
+								query: "C:\\LocalAI\\src\\app.ts",
+								result: bigBody,
+								success: true,
+							},
+						]),
+					},
+				],
+			},
+			{
+				role: "assistant",
+				content: [
+					{
+						type: "tool_use",
+						id: "edit_fail",
+						name: "editor",
+						input: {
+							path: "C:/LocalAI/src/app.ts",
+							old_text: "missing",
+							new_text: "x",
+						},
+					},
+				],
+			},
+			{
+				role: "user",
+				content: [
+					{
+						type: "tool_result",
+						tool_use_id: "edit_fail",
+						name: "editor",
+						content: JSON.stringify({
+							query: "edit:C:/LocalAI/src/app.ts",
+							result: "",
+							error: "text not found",
+							success: false,
+						}),
+					},
+				],
+			},
+		];
+
+		// Failed edit must NOT invalidate the prior read.
+		const afterFailedEdit = builder.buildForApi(messages);
+		expect(JSON.stringify(afterFailedEdit[1])).toContain("const v = 1;");
+
+		// Successful edit DOES invalidate the prior read, while a subsequent slice read stays fresh.
+		messages.push(
+			{
+				role: "assistant",
+				content: [
+					{
+						type: "tool_use",
+						id: "edit_ok",
+						name: "editor",
+						input: {
+							path: "c:/localai/src/app.ts",
+							old_text: "const v = 1;",
+							new_text: "const v = 2;",
+						},
+					},
+				],
+			},
+			{
+				role: "user",
+				content: [
+					{
+						type: "tool_result",
+						tool_use_id: "edit_ok",
+						name: "editor",
+						content: JSON.stringify({
+							query: "edit:c:/localai/src/app.ts",
+							result: "Edited c:/localai/src/app.ts",
+							success: true,
+						}),
+					},
+				],
+			},
+			{
+				role: "assistant",
+				content: [
+					{
+						type: "tool_use",
+						id: "read_after",
+						name: "read_files",
+						input: {
+							files: [
+								{ path: "C:\\LocalAI\\src\\app.ts", start_line: 1, end_line: 10 },
+							],
+						},
+					},
+				],
+			},
+			{
+				role: "user",
+				content: [
+					{
+						type: "tool_result",
+						tool_use_id: "read_after",
+						name: "read_files",
+						content: JSON.stringify([
+							{
+								query: "C:\\LocalAI\\src\\app.ts:1-10",
+								result: "const v = 2;\n",
+								success: true,
+							},
+						]),
+					},
+				],
+			},
+		);
+
+		const afterSuccessEdit = builder.buildForApi(messages);
+		expect(JSON.stringify(afterSuccessEdit[1])).toContain(
+			"[outdated - file modified by a subsequent edit; re-read if needed]",
+		);
+		expect(JSON.stringify(afterSuccessEdit[1])).not.toContain("const v = 1;");
+		expect(JSON.stringify(afterSuccessEdit[7])).toContain("const v = 2;");
+	});
+
+	it("decays old bulky run_commands outputs in a batch once reclaimable bytes cross threshold", () => {
+		const builder = new MessageBuilder({
+			minOutdatedRewriteBytes: 1_500,
+			staleToolResultAfterMessages: 4,
+			staleToolResultMinChars: 500,
+		});
+		const bulkyOut = "build log line\n".repeat(200);
+		const messages: Message[] = [
+			{
+				role: "assistant",
+				content: [
+					{
+						type: "tool_use",
+						id: "cmd_old",
+						name: "run_commands",
+						input: { commands: ["dotnet build"] },
+					},
+				],
+			},
+			{
+				role: "user",
+				content: [
+					{
+						type: "tool_result",
+						tool_use_id: "cmd_old",
+						name: "run_commands",
+						content: JSON.stringify([
+							{ query: "dotnet build", result: bulkyOut, success: true },
+						]),
+					},
+				],
+			},
+			{ role: "assistant", content: [{ type: "text", text: "step 1" }] },
+			{ role: "user", content: [{ type: "text", text: "next 1" }] },
+			{ role: "assistant", content: [{ type: "text", text: "step 2" }] },
+			{ role: "user", content: [{ type: "text", text: "next 2" }] },
+			{ role: "assistant", content: [{ type: "text", text: "step 3" }] },
+		];
+
+		const built = builder.buildForApi(messages);
+		const oldBlock = JSON.stringify(built[1]);
+		expect(oldBlock).toContain("[compacted old run_commands output");
+		expect(oldBlock.length).toBeLessThan(600);
+	});
 });

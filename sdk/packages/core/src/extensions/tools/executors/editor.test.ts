@@ -312,4 +312,55 @@ describe("createEditorExecutor", () => {
 			await fs.rm(dir, { recursive: true, force: true });
 		}
 	});
+
+	it("replaces all occurrences when replace_all=true and reports match lines otherwise", async () => {
+		await withTempFile("foo = 1\nbar = foo\nbaz = foo", async (filePath, dir) => {
+			const editor = createEditorExecutor();
+			await expect(
+				editor({ path: filePath, old_text: "foo", new_text: "qux" }, dir, context),
+			).rejects.toThrow(/multiple occurrences.*line\(s\) 1, 2, 3.*replace_all=true/);
+
+			const result = await editor(
+				{ path: filePath, old_text: "foo", new_text: "qux", replace_all: true },
+				dir,
+				context,
+			);
+			expect(result).toContain("replaced 3 occurrences");
+			await expect(fs.readFile(filePath, "utf-8")).resolves.toBe(
+				"qux = 1\nbar = qux\nbaz = qux",
+			);
+		});
+	});
+
+	it("includes closest-line hint when old_text is not found due to indentation or minor mismatch", async () => {
+		await withTempFile(
+			"function greet() {\n    const msg = 'hello world';\n    return msg;\n}",
+			async (filePath, dir) => {
+				const editor = createEditorExecutor();
+				await expect(
+					editor(
+						{
+							path: filePath,
+							old_text: "  const msg = 'hello world';\n  return msg;",
+							new_text: "    return 'hi';",
+						},
+						dir,
+						context,
+					),
+				).rejects.toThrow(/text not found[\s\S]*Closest match in file \(lines 2-3 \(indentation\/whitespace differs\)\):[\s\S]*L2:     const msg = 'hello world';/);
+
+				await expect(
+					editor(
+						{
+							path: filePath,
+							old_text: "    const msg = 'hello planet';",
+							new_text: "    const msg = 'hi';",
+						},
+						dir,
+						context,
+					),
+				).rejects.toThrow(/text not found[\s\S]*Closest match in file[\s\S]*L2:     const msg = 'hello world';/);
+			},
+		);
+	});
 });

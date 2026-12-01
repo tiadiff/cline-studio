@@ -122,6 +122,7 @@ interface ConstrainedContextBudgets {
 	maxReadOutputChars: number;
 	maxReadLines: number;
 	minOutdatedRewriteBytes: number;
+	staleToolResultAfterMessages: number;
 }
 
 function resolveConstrainedContextBudgets(
@@ -142,6 +143,7 @@ function resolveConstrainedContextBudgets(
 		maxReadOutputChars: isUltraTight ? 10_000 : 16_000,
 		maxReadLines: isUltraTight ? 250 : 400,
 		minOutdatedRewriteBytes: 4_096,
+		staleToolResultAfterMessages: isUltraTight ? 10 : 14,
 	};
 }
 
@@ -149,11 +151,16 @@ function resolveModelContextWindow(
 	modelInfo: ModelInfo | undefined,
 	config?: AgentConfig,
 ): number | undefined {
+	const providerModelInfo = (
+		config?.providerConfig as
+			| { modelInfo?: { maxInputTokens?: number; contextWindow?: number } }
+			| undefined
+	)?.modelInfo;
 	const value =
 		modelInfo?.maxInputTokens ??
 		modelInfo?.contextWindow ??
-		config?.providerConfig?.modelInfo?.maxInputTokens ??
-		config?.providerConfig?.modelInfo?.contextWindow;
+		providerModelInfo?.maxInputTokens ??
+		providerModelInfo?.contextWindow;
 	return typeof value === "number" && Number.isFinite(value) && value > 0
 		? value
 		: undefined;
@@ -497,6 +504,8 @@ export class SessionRuntime {
 						// generic tool results (which now cache oversized payloads).
 						maxReadResultChars: initialBudgets.maxFileContentChars,
 						minOutdatedRewriteBytes: initialBudgets.minOutdatedRewriteBytes,
+						staleToolResultAfterMessages:
+							initialBudgets.staleToolResultAfterMessages,
 					}
 				: {}),
 			...envMessageBuilderOptions,

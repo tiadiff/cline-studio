@@ -10,9 +10,15 @@ import type { McpHub } from "@/services/mcp/McpHub"
  * settings and either silently approves or shows the approval UI. This keeps
  * active sessions in sync when the user toggles auto-approval mid-task.
  */
+export interface BuildToolPoliciesOptions {
+	/** Omit `fetch_web_content` from tool definitions (e.g. constrained local LLM sessions). */
+	disableWebFetch?: boolean
+}
+
 export function buildToolPolicies(
 	_settings: AutoApprovalSettings,
 	mcpHub?: McpHub,
+	options?: BuildToolPoliciesOptions,
 ): Record<string, { enabled?: boolean; autoApprove?: boolean }> {
 	const policies: Record<string, { enabled?: boolean; autoApprove?: boolean }> = {}
 
@@ -22,10 +28,21 @@ export function buildToolPolicies(
 		}
 	}
 
-	set(["read_files", "read_file", "list_files", "list_code_definition_names", "search_codebase", "search_files"])
+	set([
+		"read_files",
+		"read_file",
+		"list_files",
+		"list_code_definition_names",
+		"code_symbols",
+		"search_codebase",
+		"search_files",
+	])
 	set(["editor", "replace_in_file", "write_to_file", "apply_patch", "delete_file"])
 	set(["run_commands", "execute_command"])
 	set(["fetch_web_content", "web_fetch", "web_search"])
+	if (options?.disableWebFetch) {
+		policies.fetch_web_content = { enabled: false, autoApprove: false }
+	}
 
 	if (mcpHub) {
 		for (const server of mcpHub.getServers()) {
@@ -68,9 +85,15 @@ export function isToolAutoApproved(toolName: string, settings: AutoApprovalSetti
 }
 
 function isReadTool(toolName: string): boolean {
-	return ["read_files", "read_file", "list_files", "list_code_definition_names", "search_codebase", "search_files"].includes(
-		toolName,
-	)
+	return [
+		"read_files",
+		"read_file",
+		"list_files",
+		"list_code_definition_names",
+		"code_symbols",
+		"search_codebase",
+		"search_files",
+	].includes(toolName)
 }
 
 export function isEditTool(toolName: string): boolean {

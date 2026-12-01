@@ -45,6 +45,9 @@ const DIAGNOSTICS_FETCH_TIMEOUT_MS = 1_000
 /** Cap on formatted post-edit diagnostics appended to tool output (keeps 32K/48K context lean). */
 const MAX_POST_EDIT_DIAGNOSTICS_CHARS = 2_000
 
+/** Upper bound on a HostBridge `saveOpenDocumentIfDirty` RPC so a busy host never stalls edits. */
+const SAVE_DIRTY_TIMEOUT_MS = 500
+
 export interface SdkDiffEditCoordinatorOptions {
 	/** Workspace root used to resolve relative tool paths. */
 	getCwd: () => Promise<string>
@@ -66,6 +69,8 @@ export interface SdkDiffEditCoordinatorOptions {
 	getDiagnostics?: () => Promise<FileDiagnostics[] | undefined>
 	/** Test seam: overrides post-edit settle wait before reading updated diagnostics. */
 	diagnosticsSettleMs?: number
+	/** Injectable for tests. Defaults to HostProvider.workspace.saveOpenDocumentIfDirty when initialized. */
+	saveOpenDocumentIfDirty?: (filePath: string) => Promise<void>
 }
 
 interface DiffEditSession {
@@ -141,6 +146,9 @@ export class SdkDiffEditCoordinator {
 		const toolCallId = context.toolCallId ?? ""
 		const hadPreApprovalPreview = this.sessions.has(toolCallId)
 		try {
+			if (typeof input?.path === "string" && input.path.length > 0) {
+				await this.saveDirtyDocument(resolveEditPath(cwd, input.path))
+			}
 			if (!hadPreApprovalPreview && !this.options.isBackgroundEditEnabled()) {
 				// Auto-approved (or hook-approved) edit: no preview was opened at approval
 				// time, so show one now. Best-effort — never blocks the edit.
@@ -275,6 +283,7 @@ export class SdkDiffEditCoordinator {
 		}
 		const cwd = await this.options.getCwd()
 		const absolutePath = resolveEditPath(cwd, input.path)
+		await this.saveDirtyDocument(absolutePath)
 		let originalContent: string | undefined
 		try {
 			originalContent = await fs.readFile(absolutePath, "utf-8")
@@ -392,6 +401,22 @@ export class SdkDiffEditCoordinator {
 
 	private createPreview(): EditPreview {
 		return this.options.createEditPreview?.() ?? HostProvider.get().createEditPreview()
+	}
+
+	private async saveDirtyDocument(filePath: string): Promise<void> {
+		try {
+			const savePromise = this.options.saveOpenDocumentIfDirty
+				? this.options.saveOpenDocumentIfDirty(filePath)
+				: HostProvider.isInitialized()
+					? HostProvider.workspace.saveOpenDocumentIfDirty({ filePath }).then(() => undefined)
+					: undefined
+			if (!savePromise) {
+				return
+			}
+			await Promise.race([savePromise, delay(SAVE_DIRTY_TIMEOUT_MS)])
+		} catch (error) {
+			Logger.warn(`[SdkDiffEditCoordinator] Failed to save dirty open document ${filePath}: ${error}`)
+		}
 	}
 
 	private async captureDiagnosticsSnapshot(): Promise<FileDiagnostics[] | undefined> {
@@ -526,11 +551,13 @@ export function computeNewEditorContent(
 	if (occurrences === 0) {
 		throw new Error(`No replacement performed: text not found in ${filePath}.`)
 	}
-	if (occurrences > 1) {
+	if (occurrences > 1 && input.replace_all !== true) {
 		throw new Error(`No replacement performed: multiple occurrences of text found in ${filePath}.`)
 	}
-	// Replacer function so "$"-sequences in new_text are inserted literally, as the executor does.
-	return originalContent.replace(normalizedOldText, () => normalizedNewText)
+	// Avoid String.replace "$"-sequence expansion, matching the SDK executor.
+	return input.replace_all === true
+		? originalContent.split(normalizedOldText).join(normalizedNewText)
+		: originalContent.replace(normalizedOldText, () => normalizedNewText)
 }
 
 /** Mirrors the SDK executor's resolveFilePath (restrictToCwd=true): absolute paths pass through. */

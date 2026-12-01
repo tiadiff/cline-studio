@@ -14,7 +14,7 @@ export const INPUT_ARG_CHAR_LIMIT = 6000;
  */
 const AbsolutePath = z
 	.string()
-	.describe("The absolute path of a text file to read content from");
+	.describe("Absolute or workspace-relative file path");
 
 export const ReadFileLineRangeSchema = z
 	.object({
@@ -26,20 +26,16 @@ export const ReadFileLineRangeSchema = z
 			.positive()
 			.nullable()
 			.optional()
-			.describe(
-				"Optional one-based starting line number to read from; use null or omit for the start of the file",
-			),
+			.describe("Optional 1-based start line"),
 		end_line: z.coerce
 			.number()
 			.int()
 			.positive()
 			.nullable()
 			.optional()
-			.describe(
-				"Optional one-based ending line number to read through; use null or omit to read to the end of the file or the read cap, whichever comes first",
-			),
+			.describe("Optional 1-based inclusive end line"),
 	})
-	.describe("Optional inclusive one-based file line range");
+	.describe("Optional 1-based line range");
 
 export const ReadFileRequestSchema = z
 	.object({
@@ -47,9 +43,7 @@ export const ReadFileRequestSchema = z
 		start_line: ReadFileLineRangeSchema.shape.start_line,
 		end_line: ReadFileLineRangeSchema.shape.end_line,
 	})
-	.describe(
-		"A file read request with optional inclusive one-based line bounds. Always include path; start_line/end_line must be on the same object as the path they apply to, never in a separate array element",
-	);
+	.describe("File entry with path and optional 1-based start_line/end_line");
 
 /**
  * Schema for read_files tool input
@@ -58,7 +52,7 @@ export const ReadFilesInputSchema = z.object({
 	files: z
 		.array(ReadFileRequestSchema)
 		.describe(
-			"Array of file read requests; each element is one file and must include path. Omit start_line/end_line or set them to null to read from the start; provide integers on the same object as the path to return only that inclusive one-based line range — never emit a range as its own array element. Reads are capped, so page through long files with start_line/end_line. Prefer this tool over running terminal command to get file content for better performance and reliability.",
+			"Files to read; put optional start_line/end_line on the same object as path",
 		),
 });
 
@@ -109,23 +103,17 @@ export const ReadFilesInputUnionSchema = z.union([
  * Schema for search_codebase tool input
  */
 export const SearchCodebaseInputSchema = z.object({
-	queries: z
-		.array(z.string())
-		.describe("Array of regex search queries to execute"),
+	queries: z.array(z.string()).describe("Regex queries to search"),
 	path: z
 		.string()
 		.nullable()
 		.optional()
-		.describe(
-			"Optional relative or absolute subdirectory or file path to scope the search; omit or null for workspace root",
-		),
+		.describe("Optional subdirectory or file path (relative or absolute)"),
 	glob: z
 		.string()
 		.nullable()
 		.optional()
-		.describe(
-			"Optional file glob filter (e.g. '*.ts', '*.cs', '!*.test.ts') to narrow matched files",
-		),
+		.describe("Optional file glob filter (e.g. '*.ts', '*.cs', '!*.test.ts')"),
 });
 
 /**
@@ -144,25 +132,21 @@ export const SearchCodebaseUnionInputSchema = z.union([
 
 const CommandInputSchema = z
 	.string()
-	.describe(
-		`The non-interactive shell command to execute - MUST keep input short and concise (within ${INPUT_ARG_CHAR_LIMIT * 2} characters) to avoid timeouts.`,
-	);
+	.describe(`Non-interactive command (max ${INPUT_ARG_CHAR_LIMIT * 2} chars)`);
 
 export const StructuredCommandInputSchema = z.object({
-	command: z
-		.string()
-		.min(1)
-		.describe("The executable to run directly without shell parsing."),
-	args: z
-		.array(z.string())
-		.optional()
-		.describe("Optional argv list passed directly to the executable."),
+	command: z.string().min(1).describe("Executable path or name"),
+	args: z.array(z.string()).optional().describe("Argv list"),
 });
 
 export const StructuredCommandEntrySchema = z.union([
 	CommandInputSchema,
 	StructuredCommandInputSchema,
 ]);
+
+const CommandCwdSchema = z
+	.preprocess((value) => (value === null ? undefined : value), z.string().optional())
+	.describe("Optional working directory (relative to workspace or absolute)");
 
 export const RunCommandsInputSchema = z.object({
 	commands: z
@@ -171,11 +155,13 @@ export const RunCommandsInputSchema = z.object({
 		// accepts an empty list so the normalizer can reject it with one clear
 		// message instead of a union error.
 		.min(1)
-		.describe("Array of complete shell command strings to execute."),
+		.describe("Shell commands to run"),
+	cwd: CommandCwdSchema,
 });
 
 const StructuredCommandsInputSchema = z.object({
 	commands: z.array(StructuredCommandEntrySchema),
+	cwd: CommandCwdSchema,
 });
 
 /**
@@ -184,11 +170,11 @@ const StructuredCommandsInputSchema = z.object({
 export const RunCommandsInputUnionSchema = z.union([
 	RunCommandsInputSchema,
 	StructuredCommandsInputSchema,
-	z.object({ commands: StructuredCommandEntrySchema }),
+	z.object({ commands: StructuredCommandEntrySchema, cwd: CommandCwdSchema }),
 	z.array(StructuredCommandInputSchema),
 	StructuredCommandInputSchema,
-	z.object({ command: CommandInputSchema }),
-	z.object({ cmd: CommandInputSchema }),
+	z.object({ command: CommandInputSchema, cwd: CommandCwdSchema }),
+	z.object({ cmd: CommandInputSchema, cwd: CommandCwdSchema }),
 	z.array(z.string()),
 	z.string(),
 ]);
@@ -197,17 +183,15 @@ export const RunCommandsInputUnionSchema = z.union([
  * Schema for a single web fetch request
  */
 export const WebFetchRequestSchema = z.object({
-	url: z.string().describe("The URL to fetch"),
-	prompt: z.string().min(2).describe("Analysis prompt for the fetched content"),
+	url: z.string().describe("URL to fetch"),
+	prompt: z.string().min(2).describe("What to extract"),
 });
 
 /**
  * Schema for fetch_web_content tool input
  */
 export const FetchWebContentInputSchema = z.object({
-	requests: z
-		.array(WebFetchRequestSchema)
-		.describe("Array of the URLs for the web fetch requests"),
+	requests: z.array(WebFetchRequestSchema).describe("Fetch requests"),
 });
 
 /**
@@ -215,10 +199,7 @@ export const FetchWebContentInputSchema = z.object({
  */
 export const EditFileInputSchema = z
 	.object({
-		path: z
-			.string()
-			.min(1)
-			.describe("The absolute path for the action to be performed on"),
+		path: z.string().min(1).describe("Target file path"),
 		// Advertise old_text as a plain string: when the schema allows null, some
 		// models send null instead of the real text for replacement edits. Other
 		// models send null for optionals they aren't using, so null is still
@@ -229,12 +210,12 @@ export const EditFileInputSchema = z
 				z.string().optional(),
 			)
 			.describe(
-				`Exact text to replace (must match exactly once). Omit this when creating a missing file or inserting via insert_line. Keep this at or below ${INPUT_ARG_CHAR_LIMIT} characters when possible; larger payloads should be split across multiple tool calls to avoid timeouts.`,
+				`Exact text to replace (unique unless replace_all=true; omit to create or use insert_line; <=${INPUT_ARG_CHAR_LIMIT} chars)`,
 			),
 		new_text: z
 			.string()
 			.describe(
-				`The new content to write when creating a missing file, the replacement text for edits, or the inserted text when insert_line is provided. Keep this at or below ${INPUT_ARG_CHAR_LIMIT} characters when possible; for large edits, use multiple calls with small chunks of old_text and new_text to iteratively edit the file.`,
+				`Replacement, inserted, or new-file content (<=${INPUT_ARG_CHAR_LIMIT} chars)`,
 			),
 		// See start_line above: coerced so a stringified line number still applies.
 		insert_line: z.coerce
@@ -243,11 +224,17 @@ export const EditFileInputSchema = z
 			.nullable()
 			.optional()
 			.describe(
-				"Optional positive one-based boundary line. When provided, the tool inserts new_text before that line instead of performing a replacement edit; use line_count + 1 to append at EOF.",
+				"Optional 1-based line to insert new_text before (line_count+1 appends at EOF)",
 			),
+		replace_all: z
+			.preprocess(
+				(value) => (value === null ? undefined : value),
+				z.boolean().optional(),
+			)
+			.describe("Replace all occurrences of old_text (default false)"),
 	})
 	.describe(
-		"Edit a text file by replacing old_text with new_text, create the file with new_text if it does not exist, or insert new_text at insert_line when insert_line is provided. Prefer using this tool for file edits over shell commands. IMPORTANT: large edits can time out, so use small chunks and multiple calls when possible.",
+		"Edit, create, or insert in a text file; split large edits into small calls",
 	);
 
 /**
@@ -258,13 +245,9 @@ export const ApplyPatchInputSchema = z
 		input: z
 			.string()
 			.min(1)
-			.describe(
-				"The freeform apply_patch payload in the canonical patch grammar (e.g *** Begin Patch, *** Update File:, @@, and *** End Patch).",
-			),
+			.describe("Freeform patch payload (*** Begin Patch ... *** End Patch)"),
 	})
-	.describe(
-		"Modify or create a text file by applying patches using the canonical apply_patch diff grammar. Prefer sending the patch body directly rather than wrapping it in shell syntax. IMPORTANT: large patches can time out, so use small chunks and multiple calls when possible.",
-	);
+	.describe("Apply canonical freeform patches to files in small chunks");
 export const ApplyPatchInputUnionSchema = z.union([
 	ApplyPatchInputSchema,
 	z.string(),
@@ -274,31 +257,20 @@ export const ApplyPatchInputUnionSchema = z.union([
  * Schema for skills tool input
  */
 export const SkillsInputSchema = z.object({
-	skill: z.string().min(1).describe("Name of the skill to execute."),
-	args: z
-		.string()
-		.nullable()
-		.optional()
-		.describe("Arguments for the skill; use null when omitted"),
+	skill: z.string().min(1).describe("Skill name"),
+	args: z.string().nullable().optional().describe("Optional skill arguments"),
 });
 
 /**
  * Schema for ask_followup_question tool input
  */
 export const AskQuestionInputSchema = z.object({
-	question: z
-		.string()
-		.min(1)
-		.describe(
-			'The single question to ask the user. E.g. "How can I help you?"',
-		),
+	question: z.string().min(1).describe("Single question for the user"),
 	options: z
 		.array(z.string().min(1))
 		.min(2)
 		.max(5)
-		.describe(
-			"Array of 2-5 user-selectable answer options for the single question",
-		),
+		.describe("2-5 selectable answer options"),
 });
 
 export const SubmitInputSchema = z.object({

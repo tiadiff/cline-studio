@@ -195,10 +195,8 @@ export class MessageTranslatorState {
 		const durationMs = Math.max(1, now - this.iterationStartTimeMs)
 		const ttftMs =
 			this.firstTokenTimeMs !== undefined ? Math.max(0, this.firstTokenTimeMs - this.iterationStartTimeMs) : undefined
-		const genMs =
-			this.firstTokenTimeMs !== undefined ? Math.max(1, now - this.firstTokenTimeMs) : durationMs
-		const tokensPerSecond =
-			tokensOut > 0 && genMs > 0 ? Math.round((tokensOut / (genMs / 1000)) * 10) / 10 : undefined
+		const genMs = this.firstTokenTimeMs !== undefined ? Math.max(1, now - this.firstTokenTimeMs) : durationMs
+		const tokensPerSecond = tokensOut > 0 && genMs > 0 ? Math.round((tokensOut / (genMs / 1000)) * 10) / 10 : undefined
 		return { durationMs, ttftMs, tokensPerSecond }
 	}
 
@@ -752,7 +750,8 @@ function sdkToolToClineSayTool(toolName: string, input?: unknown): ClineSayTool 
 			}
 		}
 
-		case "list_code_definition_names": {
+		case "list_code_definition_names":
+		case "code_symbols": {
 			const dirPath = getStringField(parsedInput, "path") ?? ""
 			return {
 				tool: "listCodeDefinitionNames",
@@ -2348,10 +2347,7 @@ function formatReconstructedOrchestratorPromptCard(rawEvaluation: string): strin
 		}
 	}
 
-	const calloutBody = [
-		objective ? `> **Objective:** ${objective}` : "",
-		directive ? `> **Directive:** ${directive}` : "",
-	]
+	const calloutBody = [objective ? `> **Objective:** ${objective}` : "", directive ? `> **Directive:** ${directive}` : ""]
 		.filter(Boolean)
 		.join("\n")
 
@@ -2371,7 +2367,9 @@ function formatReconstructedOrchestratorPromptCard(rawEvaluation: string): strin
 function formatReconstructedOrchestratorRevisionCard(rawFeedback: string): string {
 	const cleaned = rawFeedback.replace(/^\[ORCHESTRATOR PLAN FEEDBACK\]\s*/i, "").trim()
 	const beforeUserReq = cleaned.split(/\n\s*User request to satisfy in full:/i)[0]?.trim() || cleaned
-	const evalMatch = beforeUserReq.match(/Supervisor Evaluation:\s*([\s\S]*?)(?:\n\s*Mandatory changes to apply to the Plan:|$)/i)
+	const evalMatch = beforeUserReq.match(
+		/Supervisor Evaluation:\s*([\s\S]*?)(?:\n\s*Mandatory changes to apply to the Plan:|$)/i,
+	)
 	const changesMatch = beforeUserReq.match(/Mandatory changes to apply to the Plan:\s*([\s\S]*)$/i)
 	const evalText = evalMatch?.[1]?.trim() || "The AI Orchestrator requested changes to the plan before switching to Act Mode."
 	const changesText = changesMatch?.[1]?.trim() || ""

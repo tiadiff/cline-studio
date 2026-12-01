@@ -74,6 +74,7 @@ function normalizeShellCommandForLoopCheck(cmd: string): string {
 	return cmd
 		.trim()
 		.replace(/\s+(?:2>&1|2>\s*\$null|>\s*\$null|\*>\s*\$null|2>\s*\/dev\/null|>\s*\/dev\/null)\s*$/gi, "")
+		.replace(/\s+-(?:erroraction|ea)\s+silentlycontinue\b/gi, "")
 		.replace(/\bchocolety\b/gi, "chocolatey")
 		.replace(/\bchoco\.exe\b/gi, "chocolatey")
 		.replace(/\bchoco\b/gi, "chocolatey")

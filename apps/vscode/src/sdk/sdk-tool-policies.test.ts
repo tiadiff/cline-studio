@@ -1,6 +1,6 @@
 import { DEFAULT_AUTO_APPROVAL_SETTINGS } from "@shared/AutoApprovalSettings"
 import { describe, expect, it } from "vitest"
-import { isToolAutoApproved } from "./sdk-tool-policies"
+import { buildToolPolicies, isToolAutoApproved } from "./sdk-tool-policies"
 
 describe("isToolAutoApproved", () => {
 	it("does not auto-approve command tools by default", () => {
@@ -36,5 +36,17 @@ describe("isToolAutoApproved", () => {
 		}
 
 		expect(isToolAutoApproved("firecrawl__scrape", settings)).toBe(false)
+	})
+
+	it("auto-approves code_symbols under readFiles and disables fetch_web_content when requested", () => {
+		const readOn = {
+			...DEFAULT_AUTO_APPROVAL_SETTINGS,
+			actions: { ...DEFAULT_AUTO_APPROVAL_SETTINGS.actions, readFiles: true },
+		}
+		expect(isToolAutoApproved("code_symbols", readOn)).toBe(true)
+
+		const policies = buildToolPolicies(DEFAULT_AUTO_APPROVAL_SETTINGS, undefined, { disableWebFetch: true })
+		expect(policies.code_symbols).toEqual({ autoApprove: false })
+		expect(policies.fetch_web_content).toEqual({ enabled: false, autoApprove: false })
 	})
 })

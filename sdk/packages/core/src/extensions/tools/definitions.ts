@@ -4,6 +4,7 @@
  * Factory functions for creating the default tools.
  */
 
+import * as path from "node:path";
 import {
 	type AgentTool,
 	type AgentToolContext,
@@ -25,6 +26,7 @@ import {
 } from "./executors/output-limits";
 import {
 	coalesceOrphanReadRanges,
+	extractRunCommandsCwd,
 	formatError,
 	formatReadFileQuery,
 	formatRunCommandQueryPreview,
@@ -274,11 +276,7 @@ export function createReadFilesTool(
 	return createTool<ReadFilesInput, ToolOperationResult[]>({
 		name: "read_files",
 		description:
-			"Read the content of text or image files at the provided absolute paths, or return only an inclusive one-based line range when start_line/end_line are provided on the same file entry as its path. " +
-			"When you already know multiple files you need, read them together in one call, and call this tool in the same response as other independent tool calls. " +
-			`Each read returns at most ${MAX_READ_LINES} lines / ~${Math.round(MAX_READ_OUTPUT_CHARS / 1024)}k characters; longer files report their total line count, page through them with start_line/end_line on that file's entry. ` +
-			"Binary files that are not image and large files are not supported. " +
-			"Returns file contents or error messages for each path. ",
+			`Read text or image files (batch multiple files in one call). Cap: ${MAX_READ_LINES} lines / ~${Math.round(MAX_READ_OUTPUT_CHARS / 1024)}k chars per file; use start_line/end_line on each file entry to page.`,
 		inputSchema: zodToJsonSchema(ReadFilesInputSchema),
 		timeoutMs: timeoutMs * 2, // Account for multiple files
 		retryable: true,
@@ -372,10 +370,8 @@ export function createSearchTool(
 		name: "search_codebase",
 		resultPolicy: "cache-oversized",
 		description:
-			"Perform regex pattern searches across the codebase. " +
-			"Supports multiple parallel queries plus optional `path` (subdirectory/file) and `glob` (e.g. '*.ts', '*.cs', '!*.test.ts') filters—prefer this over shell grep/Select-String. " +
-			"Use for finding code patterns, function definitions, class names, imports, etc. " +
-			`Output beyond ~${Math.round(MAX_SEARCH_OUTPUT_CHARS / 1000)}k characters per query is middle-truncated; narrow patterns, path, or glob beat broad searches.`,
+			"Regex search across the codebase (prefer over shell grep/Select-String). Supports parallel queries plus optional path and glob filters. " +
+			`Results >~${Math.round(MAX_SEARCH_OUTPUT_CHARS / 1000)}k chars are middle-truncated; narrow with path/glob.`,
 		inputSchema: zodToJsonSchema(SearchCodebaseInputSchema),
 		timeoutMs: timeoutMs * 2,
 		retryable: true,
@@ -443,8 +439,7 @@ export function createSearchTool(
 }
 
 const RUN_COMMANDS_SHARED_INSTRUCTIONS =
-	"Use for listing files, checking git status, running builds, executing tests, etc. " +
-	"Commands must be non-interactive. Commands that require follow-up input like pagers should be skipped or used with supported flags/env (e.g. git --no-pager, --non-interactive) to bypass the interaction steps. ";
+	"Non-interactive only (use flags like git --no-pager). Use optional cwd instead of cd prefixes. ";
 
 /**
  * PowerShell quoting guidance. Models default to bash/C escaping, but in
@@ -454,9 +449,8 @@ const RUN_COMMANDS_SHARED_INSTRUCTIONS =
  * current drive.
  */
 const POWERSHELL_QUOTING_INSTRUCTIONS =
-	'PowerShell escapes with a backtick (`), not a backslash: inside double quotes, \\" ends the string. Put literal paths in single quotes. ' +
-	"Use cmdlets such as Remove-Item -LiteralPath instead of cmd /c; cmd re-parses the quotes, and a mis-quoted path can become extra targets such as the drive root. " +
-	"Before a recursive or forced delete, confirm the exact target, for example with -WhatIf. ";
+	'PowerShell escapes with a backtick (`), not a backslash: inside double quotes, \\" ends the string. ' +
+	"Single-quote literal paths; use Remove-Item -LiteralPath instead of cmd /c and confirm destructive deletes with -WhatIf. ";
 
 /**
  * Build the run_commands tool description for the shell that will actually
@@ -488,30 +482,26 @@ export function buildRunCommandsDescription(
 		const wrapper = `${executable} ${shellKind === "powershell" ? "-Command" : "/c"}`;
 		const sequencingOperator = shellKind === "powershell" ? "';'" : "'&&'";
 		return (
-			`Run non-interactive shell commands from the root of the workspace${isWindows ? " in Windows environment" : ""}. ` +
+			`Run non-interactive shell commands${isWindows ? " in Windows environment" : ""}. ` +
 			RUN_COMMANDS_SHARED_INSTRUCTIONS +
-			`Output beyond ~${Math.round(MAX_COMMAND_OUTPUT_CHARS / 1000)}k characters is middle-truncated (start and end preserved); filter output when you need specific sections. ` +
-			`Commands run through ${shellName}; quote paths and arguments for ${executable} and use ${sequencingOperator} to sequence commands. ` +
-			`Write commands directly; do not wrap them in another ${wrapper} invocation. ` +
+			`Commands run through ${shellName}; quote paths and arguments for ${executable}, use ${sequencingOperator} to sequence commands, and do not wrap them in another ${wrapper} invocation. ` +
 			(shellKind === "powershell" ? POWERSHELL_QUOTING_INSTRUCTIONS : "") +
 			"Only start another shell when you intentionally need a different shell or a separate process. " +
-			"Include multiple commands in the same call when they are independent and safe to run concurrently. When independent reads, searches, or edits are also needed, call those tools in the same response."
+			`Output >~${Math.round(MAX_COMMAND_OUTPUT_CHARS / 1000)}k chars is middle-truncated.`
 		);
 	}
 
 	const environmentNote =
 		shellKind === "wsl"
-			? "Commands run through bash in WSL (wsl.exe); the Windows working directory is mounted under /mnt/<drive>. "
+			? "Commands run through bash in WSL (wsl.exe; Windows cwd under /mnt/<drive>). "
 			: isWindows
 				? "Commands run through a POSIX (bash-compatible) shell on Windows. "
 				: "";
 	return (
-		"Run non-interactive shell commands from the root of the workspace. " +
+		"Run non-interactive shell commands. " +
 		RUN_COMMANDS_SHARED_INSTRUCTIONS +
 		environmentNote +
-		"Commands should be properly shell-escaped and targeted to avoid error or timeout. Include multiple commands in the same call when they are independent complete shell commands and safe to run concurrently; multiline scripts and heredocs must be a single command string. When independent reads, searches, or edits are also needed, call those tools in the same response. " +
-		`Output beyond ~${Math.round(MAX_COMMAND_OUTPUT_CHARS / 1000)}k characters is middle-truncated (start and end preserved); pipe through grep/head/tail when you need specific sections of large output. ` +
-		"For long-running commands, run them in background and redirect output to a tmp file that you can read from later."
+		`Output >~${Math.round(MAX_COMMAND_OUTPUT_CHARS / 1000)}k chars is middle-truncated; filter with grep/head/tail.`
 	);
 }
 
@@ -562,10 +552,16 @@ export function createShellTool(
 			const commands = coalesceAdjacentStringHeredocs(
 				normalizeRunCommandsInput(input),
 			);
+			const requestedCwd = extractRunCommandsCwd(input);
+			const effectiveCwd = requestedCwd
+				? path.isAbsolute(requestedCwd)
+					? path.normalize(requestedCwd)
+					: path.resolve(cwd, requestedCwd)
+				: cwd;
 
 			return executeShellCommands(commands, {
 				executor,
-				cwd,
+				cwd: effectiveCwd,
 				context,
 				timeoutMs,
 				timeoutSource,
@@ -599,10 +595,7 @@ export function createWebFetchTool(
 
 	return createTool<FetchWebContentInput, ToolOperationResult[]>({
 		name: "fetch_web_content",
-		description:
-			"Fetch content from URLs and analyze them using the provided prompts. " +
-			"Use for retrieving documentation, API references, or any web content. " +
-			"Each request includes a URL and a prompt describing what information to extract. Fetch independent URLs together in one call, and call this tool in the same response as other independent tool calls.",
+		description: "Fetch URLs and extract info matching each prompt.",
 		inputSchema: zodToJsonSchema(FetchWebContentInputSchema),
 		timeoutMs: timeoutMs * 2,
 		retryable: true,
@@ -743,10 +736,8 @@ export function createEditorTool(
 	return createTool<EditFileInput, ToolOperationResult>({
 		name: "editor",
 		description:
-			"An editor for controlled filesystem edits on the text file at the provided path. " +
-			"Provide `insert_line` to insert `new_text` at a specific line number. " +
-			"Otherwise, the tool replaces `old_text` with `new_text`, or creates the file with `new_text` if file does not exist. " +
-			"Use this tool for making small, precise edits to existing files or creating new files over shell commands. If several edits to different files or non-overlapping regions are already known, emit multiple editor tool calls in the same response instead of serializing them across turns.",
+			"Edit, create, or insert into text files (prefer over shell writes). " +
+			"Replaces old_text with new_text (set replace_all=true for all matches), inserts at insert_line, or creates missing files. Batch independent edits in parallel.",
 
 		inputSchema: zodToJsonSchema(EditFileInputSchema),
 		timeoutMs,
@@ -803,12 +794,7 @@ export function createSkillsTool(
 	const timeoutMs = config.skillsTimeoutMs ?? 15000;
 
 	const baseDescription =
-		"Execute a skill within the main conversation. " +
-		"When users ask you to perform tasks, check if any available skills match. " +
-		"When users reference a slash command, invoke it with this tool. " +
-		'Input: `skill` (required) and optional `args`. Example: `skill: "pdf"`, `skill: "commit", args: "-m \\"Fix bug\\""`, `skill: "review-pr", args: "123"`, `skill: "ms-office-suite:pdf"`. ' +
-		"When a skill matches the user's request, invoking this tool is a blocking requirement before any other response. " +
-		"Never mention a skill without invoking this tool.";
+		"Invoke a configured skill or slash command by name (`skill` and optional `args`). Always call this tool when a skill matches.";
 
 	const tool = createTool<SkillsInput, string>({
 		name: "skills",
@@ -880,12 +866,7 @@ export function createAskQuestionTool(
 		successContext:
 			"The user has answered the question. Continue working on their task using that answer.",
 		description:
-			"Ask user a question for clarifying or gathering information needed to complete the task. " +
-			"For example, ask the user clarifying questions about a key implementation decision. " +
-			"You should only ask one question. " +
-			"Provide an array of 2-5 options for the user to choose from. " +
-			"Never include an option to toggle to Act mode. " +
-			"The run continues after the user answers: keep working on the task using their answer.",
+			"Ask the user one clarifying question with 2-5 options (never offer an option to switch to Act mode). Continue working after the answer.",
 		inputSchema: zodToJsonSchema(AskQuestionInputSchema),
 		retryable: false,
 		maxRetries: 0,

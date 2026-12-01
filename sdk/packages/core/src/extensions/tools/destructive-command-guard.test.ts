@@ -176,4 +176,36 @@ describe("destructive command guard extension", () => {
 		).toBeUndefined();
 		expect(await hook?.(makeContext({ path: "/" }, "read_files"))).toBeUndefined();
 	});
+
+	it("allows deleting explicit stale .git lockfiles while still blocking .git deletion and renames", async () => {
+		const hook = createDestructiveCommandGuardExtension({ cwd: "C:\\LocalAI\\demo" }).hooks?.beforeTool;
+		expect(
+			await hook?.(makeContext({ commands: ["Remove-Item -Force -LiteralPath '.git\\index.lock'"] })),
+		).toBeUndefined();
+		expect(
+			await hook?.(makeContext({ commands: ["rm -f .git/refs/heads/main.lock"] })),
+		).toBeUndefined();
+
+		// Wildcards, directory deletion, and non-lock files inside .git stay blocked.
+		expect(
+			await hook?.(makeContext({ commands: ["Remove-Item -Force .git/*.lock"] })),
+		).toMatchObject({ skip: true });
+		expect(
+			await hook?.(makeContext({ commands: ["Remove-Item -Recurse -Force .git"] })),
+		).toMatchObject({ skip: true });
+		expect(
+			await hook?.(makeContext({ commands: ["Remove-Item -Force .git/config"] })),
+		).toMatchObject({ skip: true });
+
+		// Moving or renaming .git / protected folders is also blocked.
+		expect(
+			await hook?.(makeContext({ commands: ["Rename-Item -LiteralPath '.git' '.git-backup'"] })),
+		).toMatchObject({ skip: true });
+		expect(
+			await hook?.(makeContext({ commands: ["Move-Item .git C:\\Temp\\git-bak"] })),
+		).toMatchObject({ skip: true });
+		expect(
+			await hook?.(makeContext({ commands: ["mv .git .git.old"] })),
+		).toMatchObject({ skip: true });
+	});
 });

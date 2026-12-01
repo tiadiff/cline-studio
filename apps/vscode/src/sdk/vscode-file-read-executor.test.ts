@@ -52,4 +52,13 @@ describe("createWorkspaceFileReadExecutor", () => {
 	it("reports the resolved workspace path for missing relative files", async () => {
 		await expect(readFile({ path: "src/missing.ts" }, context)).rejects.toThrow(path.join(workspaceRoot, "src", "missing.ts"))
 	})
+
+	it("flushes dirty open editor buffers before reading non-cache files", async () => {
+		const saveOpenDocumentIfDirty = vi.fn(async () => {})
+		const reader = createWorkspaceFileReadExecutor(async () => workspaceRoot, {
+			saveOpenDocumentIfDirty,
+		})
+		await reader({ path: "src/app.ts" }, context)
+		expect(saveOpenDocumentIfDirty).toHaveBeenCalledWith(path.join(workspaceRoot, "src", "app.ts"))
+	})
 })

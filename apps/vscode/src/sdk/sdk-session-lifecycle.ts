@@ -12,7 +12,7 @@ import { StateManager } from "@/core/storage/StateManager"
 import type { VscodeTerminalManager } from "@/hosts/vscode/terminal/VscodeTerminalManager"
 import { McpHub } from "@/services/mcp/McpHub"
 import { Logger } from "@/shared/services/Logger"
-import type { ActiveSession } from "./cline-session-factory"
+import { type ActiveSession, shouldDisableWebFetchForSession } from "./cline-session-factory"
 import type { SdkForegroundCommandCoordinator } from "./sdk-foreground-command-coordinator"
 import { buildToolPolicies } from "./sdk-tool-policies"
 import type { SdkSessionHost } from "./session-host"
@@ -248,8 +248,13 @@ export class SdkSessionLifecycle {
 		}
 
 		const autoApprovalSettings = StateManager.get().getGlobalSettingsKey("autoApprovalSettings")
+		const disableWebFetch = shouldDisableWebFetchForSession(startInput.config)
 		const toolPolicies =
-			!hostOverride && autoApprovalSettings ? buildToolPolicies(autoApprovalSettings, this.options.mcpHub) : undefined
+			!hostOverride && autoApprovalSettings
+				? buildToolPolicies(autoApprovalSettings, this.options.mcpHub, { disableWebFetch })
+				: !hostOverride && disableWebFetch
+					? { fetch_web_content: { enabled: false, autoApprove: false } }
+					: undefined
 
 		const sdkHost = hostOverride ?? (await this.getOrCreateSharedHost())
 		if (!shouldContinue()) {

@@ -765,6 +765,29 @@ export function resolveProviderFetch(sdkProviderId: string, baseUrl: string | un
 	return LOCAL_SERVER_PROVIDERS.has(sdkProviderId) && isLocalNetworkUrl(baseUrl) ? fetchWithoutIdleTimeouts : fetch
 }
 
+/**
+ * Constrained local LLM sessions (32K-64K context windows served over localhost/LAN)
+ * rarely fetch external web pages and save ~235 schema tokens per turn when
+ * `fetch_web_content` is omitted. Set `CLINE_ENABLE_LOCAL_WEB_FETCH=1` to keep it on.
+ */
+export function shouldDisableWebFetchForSession(
+	config: Pick<CoreSessionConfig, "providerId" | "baseUrl" | "modelId" | "knownModels" | "providerConfig"> | undefined,
+): boolean {
+	if (!config?.providerId || process.env.CLINE_ENABLE_LOCAL_WEB_FETCH === "1") {
+		return false
+	}
+	const sdkProviderId = toSdkProviderId(config.providerId)
+	if (!LOCAL_SERVER_PROVIDERS.has(sdkProviderId) || !isLocalNetworkUrl(config.baseUrl)) {
+		return false
+	}
+	const providerModelInfo = (
+		config.providerConfig as { modelInfo?: { maxInputTokens?: number; contextWindow?: number } } | undefined
+	)?.modelInfo
+	const modelMeta = config.knownModels?.[config.modelId] ?? providerModelInfo
+	const contextWindow = positiveFiniteNumber(modelMeta?.maxInputTokens) ?? positiveFiniteNumber(modelMeta?.contextWindow)
+	return contextWindow === undefined || (contextWindow >= 4_096 && contextWindow <= 65_536)
+}
+
 export function resolveBaseUrl(providerId: string, config: ApiConfiguration): string | undefined {
 	const baseUrlMap: Record<string, keyof ApiConfiguration> = {
 		anthropic: "anthropicBaseUrl",

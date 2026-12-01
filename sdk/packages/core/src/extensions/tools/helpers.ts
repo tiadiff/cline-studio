@@ -135,6 +135,18 @@ export function coalesceOrphanReadRanges(input: unknown): unknown {
 	return input;
 }
 
+export function extractRunCommandsCwd(input: unknown): string | undefined {
+	if (!input || typeof input !== "object" || Array.isArray(input)) {
+		return undefined;
+	}
+	const raw = (input as { cwd?: unknown }).cwd;
+	if (typeof raw !== "string") {
+		return undefined;
+	}
+	const trimmed = raw.trim();
+	return trimmed.length > 0 ? trimmed : undefined;
+}
+
 export function normalizeRunCommandsInput(
 	input: unknown,
 ): Array<string | StructuredCommandInput> {

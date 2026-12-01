@@ -8,16 +8,8 @@ const DEFAULT_LIST_FILES_LIMIT = 200
 const MAX_LIST_FILES_LIMIT = 500
 
 export const ListFilesInputSchema = z.object({
-	path: z
-		.string()
-		.nullable()
-		.optional()
-		.describe("Optional directory path (relative to workspace root or absolute); omit or null for workspace root"),
-	recursive: z
-		.boolean()
-		.nullable()
-		.optional()
-		.describe("List files recursively (respects .gitignore and skips build/dependency folders); defaults to false"),
+	path: z.string().nullable().optional().describe("Optional directory path (default workspace root)"),
+	recursive: z.boolean().nullable().optional().describe("List recursively respecting .gitignore (default false)"),
 	limit: z.coerce
 		.number()
 		.int()
@@ -25,9 +17,7 @@ export const ListFilesInputSchema = z.object({
 		.max(MAX_LIST_FILES_LIMIT)
 		.nullable()
 		.optional()
-		.describe(
-			`Optional maximum number of entries to return (default ${DEFAULT_LIST_FILES_LIMIT}, max ${MAX_LIST_FILES_LIMIT})`,
-		),
+		.describe(`Max entries (default ${DEFAULT_LIST_FILES_LIMIT}, max ${MAX_LIST_FILES_LIMIT})`),
 })
 
 export type ListFilesInput = z.infer<typeof ListFilesInputSchema>
@@ -66,8 +56,7 @@ export function createVscodeListFilesTool(options: VscodeListFilesToolOptions): 
 		name: "list_files",
 		resultPolicy: "cache-oversized",
 		description:
-			"List files and directories at a path (respects .gitignore and excludes node_modules/.git/dist/build/bin/obj). " +
-			"Prefer this over shell commands like Get-ChildItem/ls/dir. Use recursive=false for a quick top-level overview or recursive=true on a specific subfolder.",
+			"List files/directories respecting .gitignore (skips node_modules/.git/dist/build/bin/obj). Prefer over Get-ChildItem/ls/dir.",
 		inputSchema: zodToJsonSchema(ListFilesInputSchema),
 		timeoutMs: 15_000,
 		retryable: true,

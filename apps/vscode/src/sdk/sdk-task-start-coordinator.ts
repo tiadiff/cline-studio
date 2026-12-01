@@ -8,6 +8,7 @@ import type { Mode } from "@shared/storage/types"
 import type { StateManager } from "@/core/storage/StateManager"
 import { Logger } from "@/shared/services/Logger"
 import { isDirectory } from "@/utils/fs"
+import { appendCompactIdeContext } from "./ide-context"
 import { PROVIDER_FAILURE_ERROR_TYPE, PROVIDER_FAILURE_PHASE, type ProviderFailureTelemetry } from "./provider-failure-telemetry"
 import type { SdkMessageCoordinator } from "./sdk-message-coordinator"
 import type { SdkSessionConfigBuilder } from "./sdk-session-config-builder"
@@ -155,7 +156,8 @@ export class SdkTaskStartCoordinator {
 				if (prompt?.trim() || images?.length || files?.length) {
 					Logger.log(`[SdkController] Sending prompt to session: ${taskSessionId}`)
 					const resolvedTask = await this.options.resolveContextMentions(prompt || "")
-					this.options.sessions.fireAndForgetSend(sdkHost, taskSessionId, resolvedTask, images, files)
+					const taskWithIdeContext = await appendCompactIdeContext(resolvedTask, cwd)
+					this.options.sessions.fireAndForgetSend(sdkHost, taskSessionId, taskWithIdeContext, images, files)
 				}
 
 				Logger.log(`[SdkController] Task initialized: ${taskSessionId}`)

@@ -1905,24 +1905,21 @@ describe("zod schema conversion", () => {
 				properties: {
 					path: {
 						type: "string",
-						description:
-							"The absolute path of a text file to read content from",
+						description: "Absolute or workspace-relative file path",
 					},
 					start_line: {
 						anyOf: [{ type: "integer" }, { type: "null" }],
-						description:
-							"Optional one-based starting line number to read from; use null or omit for the start of the file",
+						description: "Optional 1-based start line",
 					},
 					end_line: {
 						anyOf: [{ type: "integer" }, { type: "null" }],
-						description:
-							"Optional one-based ending line number to read through; use null or omit to read to the end of the file or the read cap, whichever comes first",
+						description: "Optional 1-based inclusive end line",
 					},
 				},
 				required: ["path"],
 			},
 			description:
-				"Array of file read requests; each element is one file and must include path. Omit start_line/end_line or set them to null to read from the start; provide integers on the same object as the path to return only that inclusive one-based line range — never emit a range as its own array element. Reads are capped, so page through long files with start_line/end_line. Prefer this tool over running terminal command to get file content for better performance and reliability.",
+				"Files to read; put optional start_line/end_line on the same object as path",
 		});
 		expect(inputSchema.required).toEqual(["files"]);
 	});
@@ -2298,5 +2295,29 @@ describe("direct Agent question continuation", () => {
 				(message) => message.metadata?.displayRole === "system",
 			),
 		).toHaveLength(1);
+	});
+});
+
+describe("run_commands optional cwd parameter", () => {
+	it("resolves relative and absolute cwd overrides without mutating workspace default", async () => {
+		const seenCwds: string[] = [];
+		const tool = createShellTool(
+			async (_cmd, execCwd) => {
+				seenCwds.push(execCwd);
+				return "ok";
+			},
+			{ cwd: "/workspace/root" },
+		);
+		const ctx: AgentToolContext = {
+			agentId: "a",
+			conversationId: "c",
+			iteration: 1,
+		};
+
+		await tool.execute({ commands: ["echo 1"], cwd: "sub/dir" }, ctx);
+		await tool.execute({ commands: ["echo 2"] }, ctx);
+
+		expect(seenCwds[0].replace(/\\/g, "/")).toMatch(/\/workspace\/root\/sub\/dir$/);
+		expect(seenCwds[1]).toBe("/workspace/root");
 	});
 });
