@@ -847,4 +847,55 @@ describe("createCheckpointHooks", () => {
 			await rm(cwd, { recursive: true, force: true });
 		}
 	});
+
+	it("skips untracked snapshot cleanly (falling back to HEAD or 2-parent stash) when an untracked file exceeds size budget", async () => {
+		const cwd = await createGitRepo();
+		const sessionId = "sess_oversized_untracked";
+		let metadata: Record<string, unknown> | undefined;
+		const warnLogs: string[] = [];
+		try {
+			// Create a small untracked file and an oversized untracked binary above the custom 1 KB test cap.
+			await writeFile(join(cwd, "small.txt"), "ok\n", "utf8");
+			await writeFile(join(cwd, "huge.bin"), Buffer.alloc(2048, 0x41));
+
+			const hooks = createCheckpointHooks({
+				cwd,
+				sessionId,
+				maxUntrackedFileBytes: 1024,
+				logger: {
+					log: (msg: string) => warnLogs.push(msg),
+					debug: () => {},
+					error: () => {},
+				},
+				readSessionMetadata: async () => metadata,
+				writeSessionMetadata: async (next) => {
+					metadata = next;
+				},
+			});
+
+			await runCheckpointHooks(hooks);
+
+			// Clean tracked tree + oversized untracked file => falls back to HEAD commit without creating scratch index or ^3.
+			const first = (metadata?.checkpoint as CheckpointMetadata).latest;
+			expect(first.kind).toBe("commit");
+			expect(existsSync(checkpointScratchDir(cwd, sessionId))).toBe(false);
+			expect(
+				warnLogs.some((m) => m.includes("Checkpoint skipped untracked snapshot")),
+			).toBe(true);
+
+			// Tracked modification + oversized untracked file => creates 2-parent stash without ^3 so restore never deletes huge.bin.
+			await writeFile(join(cwd, "note.txt"), "modified-tracked\n", "utf8");
+			await runCheckpointHooks(hooks, {
+				messages: [userMessage("first request"), userMessage("second request")],
+			});
+			const second = (metadata?.checkpoint as CheckpointMetadata).latest;
+			expect(second.kind).toBe("stash");
+			await expect(
+				runGit(cwd, "cat-file", "-e", `${second.ref}^3^{commit}`),
+			).rejects.toThrow();
+		} finally {
+			await deleteCheckpointRefs(cwd, sessionId);
+			await rm(cwd, { recursive: true, force: true });
+		}
+	});
 });

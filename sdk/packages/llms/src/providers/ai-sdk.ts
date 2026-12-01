@@ -2193,7 +2193,7 @@ function resolveLocalGatewayRoot(baseUrl: string | undefined): string | undefine
 
 function isRecoverableLocalGatewayError(message: string | undefined): boolean {
 	if (!message) return false;
-	return /(502|503|504|gateway_timeout|timeout|timed out|TTFT\/model-swap|ECONNREFUSED|ECONNRESET|fetch failed|NoOutputGeneratedError)/i.test(
+	return /(502|503|504|bad gateway|service unavailable|gateway timeout|gateway_timeout|non raggiungibile|timeout|timed out|TTFT\/model-swap|ECONNREFUSED|ECONNRESET|fetch failed|NoOutputGeneratedError)/i.test(
 		message,
 	);
 }

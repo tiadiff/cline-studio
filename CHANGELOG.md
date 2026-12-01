@@ -1,5 +1,13 @@
 # Changelog
 
+## [4.2.38] - 2026-12-01 11:31
+
+### Fixed
+
+- Prevented `beforeModel` git checkpoints (`checkpoint-hooks.ts`) from hanging indefinitely on repositories with large untracked binaries by enforcing an all-or-nothing untracked snapshot budget (25 MB per file, 100 MB total, 5,000 files max) and 10-second `SIGKILL` timeouts on all checkpoint git commands, falling back safely to HEAD or 2-parent stashes so restore never deletes untracked files.
+- Resolved native Git for Windows (`C:\Program Files\Git\cmd\git.exe`) before MSYS2/devkitPro `git.exe` in `checkpoint-hooks.ts` and `checkpoint-restore.ts` (avoiding Cygwin `{}` brace stripping on `HEAD^{tree}` / `^{commit}` / `stash@{0}`), and added an `update-index --refresh` retry when `git stash create` hits a cross-binary stat cache mismatch.
+- Extended `isRecoverableLocalGatewayError` in `sdk/packages/llms/src/providers/ai-sdk.ts` to match HTTP status phrases (`Bad Gateway`, `Service Unavailable`, `Gateway Timeout`, `non raggiungibile`) so LocalAI gateway self-recovery triggers reliably on wrapped AI SDK errors.
+
 ## [4.1.27]
 
 ### Added

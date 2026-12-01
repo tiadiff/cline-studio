@@ -1,6 +1,7 @@
 import { execFile as execFileCallback, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdir, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { lstat, mkdir, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import type { AgentHooks, BasicLogger, ITelemetryService } from "@cline/shared";
@@ -8,8 +9,31 @@ import { resolveClineDataDir } from "@cline/shared/storage";
 import { countUserRunMessages } from "../session/user-run-messages";
 
 const execFile = promisify(execFileCallback);
+
+/**
+ * Prefer native Git for Windows over MSYS2/Cygwin git on PATH (e.g. devkitPro),
+ * whose Cygwin argument globbing strips `{}` in git refs such as `HEAD^{tree}`
+ * and `stash@{0}` and breaks checkpoint snapshots/restores.
+ */
+export function resolveGitExecutable(): string {
+	if (process.platform === "win32") {
+		const programFiles = process.env.ProgramFiles || "C:\\Program Files";
+		const nativeGit = join(programFiles, "Git", "cmd", "git.exe");
+		if (existsSync(nativeGit)) {
+			return nativeGit;
+		}
+	}
+	return "git";
+}
+
+const GIT_EXECUTABLE = resolveGitExecutable();
 const CHECKPOINT_STASH_MESSAGE_PREFIX = "cline checkpoint session=";
 const LS_FILES_MAX_BUFFER = 1024 * 1024 * 64;
+const CHECKPOINT_GIT_TIMEOUT_MS = 10_000;
+const MAX_UNTRACKED_SNAPSHOT_FILES = 5_000;
+const MAX_UNTRACKED_SNAPSHOT_FILE_BYTES = 25 * 1024 * 1024; // 25 MB per file
+const MAX_UNTRACKED_SNAPSHOT_TOTAL_BYTES = 100 * 1024 * 1024; // 100 MB total
+const UNTRACKED_STAT_CONCURRENCY = 32;
 /**
  * Scratch dirs whose mtime is older than this are reaped opportunistically.
  * Each snapshot rewrites the index (and so touches the dir), so any live
@@ -114,6 +138,10 @@ type CreateCheckpointHooksOptions = {
 	 * outcome and duration — never file paths or contents.
 	 */
 	telemetry?: Pick<ITelemetryService, "capture">;
+	/** Optional overrides for untracked snapshot safety caps (primarily for tests). */
+	maxUntrackedFiles?: number;
+	maxUntrackedFileBytes?: number;
+	maxUntrackedTotalBytes?: number;
 };
 
 function warn(logger: BasicLogger | undefined, message: string): void {
@@ -157,8 +185,10 @@ async function runGit(
 	cwd: string,
 	args: string[],
 ): Promise<{ stdout: string; stderr: string }> {
-	const result = await execFile("git", ["-C", cwd, ...args], {
+	const result = await execFile(GIT_EXECUTABLE, ["-C", cwd, ...args], {
 		windowsHide: true,
+		timeout: CHECKPOINT_GIT_TIMEOUT_MS,
+		killSignal: "SIGKILL",
 	});
 	return {
 		stdout: result.stdout.trim(),
@@ -189,11 +219,13 @@ async function runGitWithIndex(
 	args: string[],
 ): Promise<string> {
 	const result = await execFile(
-		"git",
+		GIT_EXECUTABLE,
 		["-C", cwd, ...SCRATCH_INDEX_GIT_CONFIG, ...args],
 		{
 			windowsHide: true,
 			maxBuffer: LS_FILES_MAX_BUFFER,
+			timeout: CHECKPOINT_GIT_TIMEOUT_MS,
+			killSignal: "SIGKILL",
 			env: { ...process.env, GIT_INDEX_FILE: indexFile },
 		},
 	);
@@ -209,7 +241,7 @@ function runGitWithIndexStdin(
 ): Promise<void> {
 	return new Promise((resolve, reject) => {
 		const child = spawn(
-			"git",
+			GIT_EXECUTABLE,
 			["-C", cwd, ...SCRATCH_INDEX_GIT_CONFIG, ...args],
 			{
 				windowsHide: true,
@@ -218,12 +250,32 @@ function runGitWithIndexStdin(
 			},
 		);
 		let stderr = "";
+		let timedOut = false;
+		const timer = setTimeout(() => {
+			timedOut = true;
+			try {
+				child.kill("SIGKILL");
+			} catch {
+				// Process may have already exited.
+			}
+		}, CHECKPOINT_GIT_TIMEOUT_MS);
+		const clearTimer = () => clearTimeout(timer);
 		child.stderr.on("data", (chunk) => {
 			stderr += chunk;
 		});
-		child.on("error", reject);
+		child.on("error", (err) => {
+			clearTimer();
+			reject(err);
+		});
 		child.on("close", (code) => {
-			if (code === 0) {
+			clearTimer();
+			if (timedOut) {
+				reject(
+					new Error(
+						`git ${args[0]} timed out after ${CHECKPOINT_GIT_TIMEOUT_MS}ms`,
+					),
+				);
+			} else if (code === 0) {
 				resolve();
 			} else {
 				reject(
@@ -239,24 +291,107 @@ function runGitWithIndexStdin(
 	});
 }
 
+type UntrackedSnapshotLimits = {
+	logger?: BasicLogger;
+	maxUntrackedFiles?: number;
+	maxUntrackedFileBytes?: number;
+	maxUntrackedTotalBytes?: number;
+};
+
+/**
+ * Checks whether the untracked file set fits safely within the snapshot budget.
+ * Uses all-or-nothing semantics on purpose: `applyCheckpointToWorktree` runs
+ * `git clean -fd` whenever a stash carries a third parent (`^3`), so omitting
+ * individual oversized files while still writing `^3` would risk deleting them
+ * on restore. Returning `false` skips `^3` altogether, leaving untracked files
+ * untouched on restore and preventing multi-GB workspaces from stalling turns.
+ */
+async function untrackedFilesWithinBudget(
+	cwd: string,
+	untrackedFiles: readonly string[],
+	limits: UntrackedSnapshotLimits,
+): Promise<boolean> {
+	const maxFiles = limits.maxUntrackedFiles ?? MAX_UNTRACKED_SNAPSHOT_FILES;
+	const maxFileBytes =
+		limits.maxUntrackedFileBytes ?? MAX_UNTRACKED_SNAPSHOT_FILE_BYTES;
+	const maxTotalBytes =
+		limits.maxUntrackedTotalBytes ?? MAX_UNTRACKED_SNAPSHOT_TOTAL_BYTES;
+
+	if (untrackedFiles.length > maxFiles) {
+		warn(
+			limits.logger,
+			`Checkpoint skipped untracked snapshot: ${untrackedFiles.length} untracked files exceed limit (${maxFiles}); falling back to tracked-only/HEAD checkpoint.`,
+		);
+		return false;
+	}
+
+	let totalBytes = 0;
+	for (let i = 0; i < untrackedFiles.length; i += UNTRACKED_STAT_CONCURRENCY) {
+		const batch = untrackedFiles.slice(i, i + UNTRACKED_STAT_CONCURRENCY);
+		const results = await Promise.all(
+			batch.map(async (relPath) => {
+				// Untracked nested git repositories end with "/" and are stored as
+				// lightweight gitlink entries rather than hashed file blobs.
+				if (relPath.endsWith("/")) {
+					return { relPath, size: 0 };
+				}
+				try {
+					const info = await lstat(join(cwd, relPath));
+					return { relPath, size: info.isFile() ? info.size : 0 };
+				} catch {
+					return { relPath, size: 0 };
+				}
+			}),
+		);
+		for (const { relPath, size } of results) {
+			if (size > maxFileBytes) {
+				warn(
+					limits.logger,
+					`Checkpoint skipped untracked snapshot: "${relPath}" (${(size / (1024 * 1024)).toFixed(1)} MB) exceeds ${(maxFileBytes / (1024 * 1024)).toFixed(1)} MB limit; falling back to tracked-only/HEAD checkpoint.`,
+				);
+				return false;
+			}
+			totalBytes += size;
+			if (totalBytes > maxTotalBytes) {
+				warn(
+					limits.logger,
+					`Checkpoint skipped untracked snapshot: untracked files exceed ${(maxTotalBytes / (1024 * 1024)).toFixed(1)} MB total budget (${untrackedFiles.length} files); falling back to tracked-only/HEAD checkpoint.`,
+				);
+				return false;
+			}
+		}
+	}
+	return true;
+}
+
 /**
  * Builds a commit whose tree contains only the current untracked (but not
  * git-ignored) files, without touching the working tree or the real index.
  * This mirrors the third parent that `git stash create --include-untracked`
  * records, which the plain `git stash create` used elsewhere omits. Returns
- * `undefined` when there are no untracked files to capture.
+ * `undefined` when there are no untracked files to capture (or when they exceed
+ * safe snapshot size/count limits).
  */
 async function createUntrackedParentCommit(
 	cwd: string,
 	scratchDir: string,
+	limits: UntrackedSnapshotLimits = {},
 ): Promise<string | undefined> {
 	const listing = await execFile(
-		"git",
+		GIT_EXECUTABLE,
 		["-C", cwd, "ls-files", "--others", "--exclude-standard", "-z"],
-		{ windowsHide: true, maxBuffer: LS_FILES_MAX_BUFFER },
+		{
+			windowsHide: true,
+			maxBuffer: LS_FILES_MAX_BUFFER,
+			timeout: CHECKPOINT_GIT_TIMEOUT_MS,
+			killSignal: "SIGKILL",
+		},
 	);
 	const untrackedFiles = listing.stdout.split("\0").filter(Boolean);
 	if (untrackedFiles.length === 0) {
+		return undefined;
+	}
+	if (!(await untrackedFilesWithinBudget(cwd, untrackedFiles, limits))) {
 		return undefined;
 	}
 	// 0700: the index and pathspec enumerate workspace paths — private to the
@@ -277,10 +412,11 @@ async function createUntrackedParentCommit(
 	try {
 		await runGitWithIndex(cwd, indexFile, addArgs);
 	} catch (error) {
-		// A listed file vanishing before the add is a per-turn race, not index
-		// damage — keep the cache and let the caller degrade this turn only.
-		const stderr = String((error as { stderr?: unknown }).stderr ?? "");
-		if (stderr.includes("did not match any files")) {
+		// A timed-out git process or a listed file vanishing before the add is a
+		// per-turn failure, not index damage — degrade this turn immediately.
+		const errObj = error as { stderr?: unknown; killed?: boolean };
+		const stderr = String(errObj.stderr ?? "");
+		if (errObj.killed === true || stderr.includes("did not match any files")) {
 			throw error;
 		}
 		// A corrupt index or stale index.lock (crash mid-write, SIGKILLed git)
@@ -297,11 +433,13 @@ async function createUntrackedParentCommit(
 	// "sub/", but the index records its gitlink entry as "sub" — without the
 	// normalization the gitlink would be purged the same turn it was added.
 	const indexedListing = await execFile(
-		"git",
+		GIT_EXECUTABLE,
 		["-C", cwd, ...SCRATCH_INDEX_GIT_CONFIG, "ls-files", "-z"],
 		{
 			windowsHide: true,
 			maxBuffer: LS_FILES_MAX_BUFFER,
+			timeout: CHECKPOINT_GIT_TIMEOUT_MS,
+			killSignal: "SIGKILL",
 			env: { ...process.env, GIT_INDEX_FILE: indexFile },
 		},
 	);
@@ -350,9 +488,27 @@ async function createWorktreeStashCommit(
 	cwd: string,
 	scratchDir: string,
 	message: string,
+	limits: UntrackedSnapshotLimits = {},
 ): Promise<string | undefined> {
-	const stashRef = (await runGit(cwd, ["stash", "create", message])).stdout;
-	const untrackedParent = await createUntrackedParentCommit(cwd, scratchDir);
+	let stashRef = "";
+	try {
+		stashRef = (await runGit(cwd, ["stash", "create", message])).stdout;
+	} catch (error) {
+		// When a repo's index stat cache was written by a different git binary
+		// (e.g. MSYS2 vs native Git for Windows), `git stash create` can exit 1
+		// with empty stderr on a clean tree. Refresh the stat cache once and retry.
+		const stderr = String((error as { stderr?: unknown }).stderr ?? "").trim();
+		if (stderr.length > 0) {
+			throw error;
+		}
+		await runGit(cwd, ["update-index", "-q", "--refresh"]).catch(() => undefined);
+		stashRef = (await runGit(cwd, ["stash", "create", message])).stdout;
+	}
+	const untrackedParent = await createUntrackedParentCommit(
+		cwd,
+		scratchDir,
+		limits,
+	);
 
 	if (stashRef) {
 		if (!untrackedParent) {
@@ -599,6 +755,12 @@ export function createCheckpointHooks(
 					options.cwd,
 					checkpointScratchDir(options.cwd, options.sessionId),
 					message,
+					{
+						logger: options.logger,
+						maxUntrackedFiles: options.maxUntrackedFiles,
+						maxUntrackedFileBytes: options.maxUntrackedFileBytes,
+						maxUntrackedTotalBytes: options.maxUntrackedTotalBytes,
+					},
 				)) ?? "";
 		} catch (error) {
 			warn(
