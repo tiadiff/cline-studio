@@ -766,26 +766,14 @@ export function resolveProviderFetch(sdkProviderId: string, baseUrl: string | un
 }
 
 /**
- * Constrained local LLM sessions (32K-64K context windows served over localhost/LAN)
- * rarely fetch external web pages and save ~235 schema tokens per turn when
- * `fetch_web_content` is omitted. Set `CLINE_ENABLE_LOCAL_WEB_FETCH=1` to keep it on.
+ * Keep `fetch_web_content` enabled by default (its schema was already compressed to ~137 tokens)
+ * so models do not fall back to `curl` via `run_commands`. Set `CLINE_DISABLE_LOCAL_WEB_FETCH=1`
+ * to omit it.
  */
 export function shouldDisableWebFetchForSession(
-	config: Pick<CoreSessionConfig, "providerId" | "baseUrl" | "modelId" | "knownModels" | "providerConfig"> | undefined,
+	_config: Pick<CoreSessionConfig, "providerId" | "baseUrl" | "modelId" | "knownModels" | "providerConfig"> | undefined,
 ): boolean {
-	if (!config?.providerId || process.env.CLINE_ENABLE_LOCAL_WEB_FETCH === "1") {
-		return false
-	}
-	const sdkProviderId = toSdkProviderId(config.providerId)
-	if (!LOCAL_SERVER_PROVIDERS.has(sdkProviderId) || !isLocalNetworkUrl(config.baseUrl)) {
-		return false
-	}
-	const providerModelInfo = (
-		config.providerConfig as { modelInfo?: { maxInputTokens?: number; contextWindow?: number } } | undefined
-	)?.modelInfo
-	const modelMeta = config.knownModels?.[config.modelId] ?? providerModelInfo
-	const contextWindow = positiveFiniteNumber(modelMeta?.maxInputTokens) ?? positiveFiniteNumber(modelMeta?.contextWindow)
-	return contextWindow === undefined || (contextWindow >= 4_096 && contextWindow <= 65_536)
+	return process.env.CLINE_DISABLE_LOCAL_WEB_FETCH === "1"
 }
 
 export function resolveBaseUrl(providerId: string, config: ApiConfiguration): string | undefined {
