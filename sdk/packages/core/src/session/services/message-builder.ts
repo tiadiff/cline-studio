@@ -64,6 +64,9 @@ const DECAYABLE_TOOL_NAMES = new Set([
 	"search_files",
 	"list_files",
 	"code_symbols",
+	"fetch_web_content",
+	"web_fetch",
+	"web_search",
 ]);
 const DEFAULT_STALE_TOOL_RESULT_MIN_CHARS = 1_000;
 const DECAYED_TOOL_RESULT_PREVIEW_CHARS = 240;

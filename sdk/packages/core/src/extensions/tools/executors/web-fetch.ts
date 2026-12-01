@@ -47,34 +47,161 @@ export interface WebFetchExecutorOptions {
 	maxRedirects?: number;
 }
 
+function decodeHtmlEntities(text: string): string {
+	return text
+		.replace(/&nbsp;|&#160;/gi, " ")
+		.replace(/&amp;/gi, "&")
+		.replace(/&lt;/gi, "<")
+		.replace(/&gt;/gi, ">")
+		.replace(/&quot;/gi, '"')
+		.replace(/&apos;|&#39;/gi, "'")
+		.replace(/&middot;|&#0?183;/gi, "·")
+		.replace(/&mdash;/gi, "—")
+		.replace(/&ndash;/gi, "–")
+		.replace(/&hellip;/gi, "...")
+		.replace(/&rsquo;|&lsquo;/gi, "'")
+		.replace(/&rdquo;|&ldquo;/gi, '"')
+		.replace(/&#(\d+);/g, (_, n) => {
+			const code = Number.parseInt(n, 10);
+			return Number.isFinite(code) ? String.fromCharCode(code) : "";
+		})
+		.replace(/&#x([0-9a-f]+);/gi, (_, hex) => {
+			const code = Number.parseInt(hex, 16);
+			return Number.isFinite(code) ? String.fromCharCode(code) : "";
+		});
+}
+
+function resolveAnchorUrl(rawHref: string, baseUrl?: URL): URL | undefined {
+	const cleaned = decodeHtmlEntities(rawHref).trim();
+	if (
+		!cleaned ||
+		cleaned.startsWith("#") ||
+		/^(?:javascript|mailto|tel|data|blob):/i.test(cleaned)
+	) {
+		return undefined;
+	}
+	try {
+		const resolved = baseUrl ? new URL(cleaned, baseUrl) : new URL(cleaned);
+		if (resolved.protocol !== "http:" && resolved.protocol !== "https:") {
+			return undefined;
+		}
+		return resolved;
+	} catch {
+		return undefined;
+	}
+}
+
 /**
- * Extract text content from HTML
- * Simple implementation - strips tags and normalizes whitespace
+ * Extract readable text AND resolved hyperlinks from HTML.
+ * Preserves `<a href="...">label</a>` as `label (https://...)` so agents can
+ * follow links discovered on a page instead of re-fetching or guessing URLs.
  */
-function htmlToText(html: string): string {
+export function htmlToText(html: string, baseUrl?: URL): string {
+	const seenInlineUrlCounts = new Map<string, number>();
+
+	const withLinks = html
+		// Remove non-content elements
+		.replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, "")
+		.replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, "")
+		.replace(/<noscript\b[^>]*>[\s\S]*?<\/noscript>/gi, "")
+		.replace(/<svg\b[^>]*>[\s\S]*?<\/svg>/gi, "")
+		// Remove HTML comments
+		.replace(/<!--[\s\S]*?-->/g, "")
+		// Preserve meaningful hyperlinks inline before stripping tags
+		.replace(
+			/<a\b([^>]*)>([\s\S]*?)<\/a>/gi,
+			(_match, attrs: string, innerHtml: string) => {
+				const hrefMatch =
+					/\bhref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/i.exec(attrs);
+				const rawHref =
+					hrefMatch?.[1] ?? hrefMatch?.[2] ?? hrefMatch?.[3] ?? "";
+				const resolved = resolveAnchorUrl(rawHref, baseUrl);
+				const innerText = decodeHtmlEntities(innerHtml.replace(/<[^>]+>/g, " "))
+					.replace(/\s+/g, " ")
+					.trim();
+
+				if (!resolved) {
+					return innerText ? ` ${innerText} ` : " ";
+				}
+
+				const isSamePage =
+					baseUrl !== undefined &&
+					resolved.origin === baseUrl.origin &&
+					resolved.pathname === baseUrl.pathname &&
+					resolved.search === baseUrl.search;
+
+				if (isSamePage) {
+					return innerText ? ` ${innerText} ` : " ";
+				}
+
+				const resolvedStr = resolved.toString();
+				const count = seenInlineUrlCounts.get(resolvedStr) ?? 0;
+				seenInlineUrlCounts.set(resolvedStr, count + 1);
+				// Avoid repeating identical navbar/footer URLs over and over
+				if (count >= 2) {
+					return innerText ? ` ${innerText} ` : " ";
+				}
+
+				if (innerText) {
+					if (innerText.includes(resolvedStr)) {
+						return ` ${innerText} `;
+					}
+					const label =
+						innerText.length > 160
+							? `${innerText.slice(0, 157)}...`
+							: innerText;
+					return ` ${label} (${resolvedStr}) `;
+				}
+
+				// Icon-only link (e.g., Discord/GitHub SVG button): recover aria-label/title
+				const ariaMatch =
+					/\b(?:aria-label|title)\s*=\s*(?:"([^"]*)"|'([^']*)')/i.exec(attrs);
+				const ariaLabel = decodeHtmlEntities(
+					ariaMatch?.[1] ?? ariaMatch?.[2] ?? "",
+				)
+					.replace(/\s+/g, " ")
+					.trim();
+				if (ariaLabel) {
+					return ` ${ariaLabel} (${resolvedStr}) `;
+				}
+				if (baseUrl && resolved.origin !== baseUrl.origin) {
+					return ` (${resolvedStr}) `;
+				}
+				return " ";
+			},
+		);
+
 	return (
-		html
-			// Remove script and style elements
-			.replace(/<script[^>]*>[\s\S]*?<\/script>/gi, "")
-			.replace(/<style[^>]*>[\s\S]*?<\/style>/gi, "")
-			// Remove HTML comments
-			.replace(/<!--[\s\S]*?-->/g, "")
-			// Replace block elements with newlines
-			.replace(/<(p|div|br|hr|h[1-6]|li|tr)[^>]*>/gi, "\n")
-			// Remove all remaining tags
-			.replace(/<[^>]+>/g, " ")
-			// Decode HTML entities
-			.replace(/&nbsp;/g, " ")
-			.replace(/&amp;/g, "&")
-			.replace(/&lt;/g, "<")
-			.replace(/&gt;/g, ">")
-			.replace(/&quot;/g, '"')
-			.replace(/&#(\d+);/g, (_, n) => String.fromCharCode(parseInt(n, 10)))
-			// Normalize whitespace
-			.replace(/\s+/g, " ")
-			.replace(/\n\s+/g, "\n")
+		decodeHtmlEntities(
+			withLinks
+				// Replace block elements with newlines
+				.replace(
+					/<\/?(p|div|br|hr|h[1-6]|li|tr|section|article|header|footer)\b[^>]*>/gi,
+					"\n",
+				)
+				// Remove all remaining tags
+				.replace(/<[^>]+>/g, " "),
+		)
+			// Normalize horizontal whitespace while keeping paragraph/block newlines
+			.replace(/[ \t\r\f\v]+/g, " ")
+			.replace(/[ \t]*\n[ \t]*/g, "\n")
 			.replace(/\n{3,}/g, "\n\n")
 			.trim()
+	);
+}
+
+function normalizeFetchUrlKey(parsedUrl: URL): string {
+	const pathname =
+		parsedUrl.pathname.length > 1
+			? parsedUrl.pathname.replace(/\/+$/, "")
+			: parsedUrl.pathname;
+	return `${parsedUrl.protocol}//${parsedUrl.hostname.toLowerCase()}${parsedUrl.port ? `:${parsedUrl.port}` : ""}${pathname}${parsedUrl.search}`;
+}
+
+function isPermanentFetchErrorMessage(message: string): boolean {
+	return (
+		/\bHTTP (?:401|403|404|410|451)\b/i.test(message) ||
+		/JS-gated|Search result pages require JavaScript/i.test(message)
 	);
 }
 
@@ -95,9 +222,11 @@ function htmlToText(html: string): string {
  * )
  * ```
  */
-function isSearchEngineOrBlockedPage(parsedUrl: URL, extractedText: string): string | undefined {
+function isSearchEngineOrBlockedPage(
+	parsedUrl: URL,
+	extractedText: string,
+): string | undefined {
 	const host = parsedUrl.hostname.toLowerCase();
-	const pathAndQuery = `${parsedUrl.pathname}${parsedUrl.search}`.toLowerCase();
 
 	if (
 		((host.includes("google.") ||
@@ -140,9 +269,36 @@ export function createWebFetchExecutor(
 		// maxRedirects is available in options but native fetch handles it automatically
 	} = options;
 
+	// Per-run URL deduplication so models cannot burn context re-fetching the
+	// same URL with slightly tweaked prompts or hammering permanent 404/451 URLs.
+	const runUrlCache = new Map<
+		string,
+		Map<string, { ok: boolean; error?: string }>
+	>();
+	const MAX_CACHED_RUNS = 20;
+
+	const getRunCache = (
+		context: AgentToolContext,
+	): Map<string, { ok: boolean; error?: string }> => {
+		const runKey =
+			context.runId ?? context.conversationId ?? context.sessionId ?? "default";
+		let cache = runUrlCache.get(runKey);
+		if (!cache) {
+			if (runUrlCache.size >= MAX_CACHED_RUNS) {
+				const oldestKey = runUrlCache.keys().next().value;
+				if (oldestKey !== undefined) {
+					runUrlCache.delete(oldestKey);
+				}
+			}
+			cache = new Map();
+			runUrlCache.set(runKey, cache);
+		}
+		return cache;
+	};
+
 	return async (
 		url: string,
-		prompt: string,
+		_prompt: string,
 		context: AgentToolContext,
 	): Promise<string> => {
 		// Validate URL
@@ -163,6 +319,22 @@ export function createWebFetchExecutor(
 		const earlySearchReason = isSearchEngineOrBlockedPage(parsedUrl, "");
 		if (earlySearchReason) {
 			throw new Error(earlySearchReason);
+		}
+
+		const urlKey = normalizeFetchUrlKey(parsedUrl);
+		const runCache = getRunCache(context);
+		const previousAttempt = runCache.get(urlKey);
+		if (previousAttempt) {
+			if (previousAttempt.ok) {
+				return [
+					`URL: ${url}`,
+					``,
+					`[Already fetched earlier in this run — the full text and resolved links are already in your earlier tool result. Changing \`prompt\` does not extract different content. Do NOT fetch this URL again; use what you already read or answer the user.]`,
+				].join("\n");
+			}
+			throw new Error(
+				`Already failed fetching ${url} earlier in this run (${previousAttempt.error ?? "failed"}). Do NOT retry this URL or run curl on it; move on or report what you found.`,
+			);
 		}
 
 		// Create abort controller for timeout
@@ -243,14 +415,27 @@ export function createWebFetchExecutor(
 			// Decode as text
 			const text = new TextDecoder("utf-8").decode(buffer);
 
+			// Resolve base URL against final redirect destination when available
+			let finalBaseUrl = parsedUrl;
+			if (response.url) {
+				try {
+					finalBaseUrl = new URL(response.url);
+				} catch {
+					finalBaseUrl = parsedUrl;
+				}
+			}
+
 			// Process content based on type
 			let content: string;
 			if (
 				contentType.includes("text/html") ||
 				contentType.includes("application/xhtml")
 			) {
-				content = htmlToText(text);
-				const blockedReason = isSearchEngineOrBlockedPage(parsedUrl, content);
+				content = htmlToText(text, finalBaseUrl);
+				const blockedReason = isSearchEngineOrBlockedPage(
+					finalBaseUrl,
+					content,
+				);
 				if (blockedReason) {
 					throw new Error(blockedReason);
 				}
@@ -265,9 +450,11 @@ export function createWebFetchExecutor(
 				content = text;
 			}
 
-			// Format output with metadata
+			runCache.set(urlKey, { ok: true });
+
+			// Format output with metadata (no misleading Prompt echo — raw text + resolved links)
 			const outputLines = [
-				`URL: ${url}`,
+				`URL: ${response.url || url}`,
 				`Content-Type: ${contentType}`,
 				`Size: ${totalSize} bytes`,
 				``,
@@ -281,8 +468,6 @@ export function createWebFetchExecutor(
 				);
 			}
 
-			outputLines.push(``, `--- Analysis Request ---`, `Prompt: ${prompt}`);
-
 			return outputLines.join("\n");
 		} catch (error) {
 			clearTimeout(timeout);
@@ -290,6 +475,9 @@ export function createWebFetchExecutor(
 			if (error instanceof Error) {
 				if (error.name === "AbortError") {
 					throw new Error(`Request timed out after ${timeoutMs}ms`);
+				}
+				if (isPermanentFetchErrorMessage(error.message)) {
+					runCache.set(urlKey, { ok: false, error: error.message });
 				}
 				throw error;
 			}

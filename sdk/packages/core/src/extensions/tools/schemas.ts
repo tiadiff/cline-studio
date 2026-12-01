@@ -145,7 +145,10 @@ export const StructuredCommandEntrySchema = z.union([
 ]);
 
 const CommandCwdSchema = z
-	.preprocess((value) => (value === null ? undefined : value), z.string().optional())
+	.preprocess(
+		(value) => (value === null ? undefined : value),
+		z.string().optional(),
+	)
 	.describe("Optional working directory (relative to workspace or absolute)");
 
 export const RunCommandsInputSchema = z.object({
@@ -183,8 +186,13 @@ export const RunCommandsInputUnionSchema = z.union([
  * Schema for a single web fetch request
  */
 export const WebFetchRequestSchema = z.object({
-	url: z.string().describe("URL to fetch"),
-	prompt: z.string().min(2).describe("What to extract"),
+	url: z.string().describe("Direct URL to fetch"),
+	prompt: z
+		.string()
+		.optional()
+		.describe(
+			"Optional note (raw text + resolved links are always returned; never re-fetch the same URL with a different prompt)",
+		),
 });
 
 /**

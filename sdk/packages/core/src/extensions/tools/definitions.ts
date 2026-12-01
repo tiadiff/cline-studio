@@ -275,8 +275,7 @@ export function createReadFilesTool(
 
 	return createTool<ReadFilesInput, ToolOperationResult[]>({
 		name: "read_files",
-		description:
-			`Read text or image files (batch multiple files in one call). Cap: ${MAX_READ_LINES} lines / ~${Math.round(MAX_READ_OUTPUT_CHARS / 1024)}k chars per file; use start_line/end_line on each file entry to page.`,
+		description: `Read text or image files (batch multiple files in one call). Cap: ${MAX_READ_LINES} lines / ~${Math.round(MAX_READ_OUTPUT_CHARS / 1024)}k chars per file; use start_line/end_line on each file entry to page.`,
 		inputSchema: zodToJsonSchema(ReadFilesInputSchema),
 		timeoutMs: timeoutMs * 2, // Account for multiple files
 		retryable: true,
@@ -595,7 +594,8 @@ export function createWebFetchTool(
 
 	return createTool<FetchWebContentInput, ToolOperationResult[]>({
 		name: "fetch_web_content",
-		description: "Fetch direct URLs (use web_search for search queries, never fetch search engine or guessed URLs repeatedly).",
+		description:
+			"Fetch raw text and resolved links from direct URLs. Never re-fetch the same URL with a different prompt (it returns identical content); use web_search for search queries.",
 		inputSchema: zodToJsonSchema(FetchWebContentInputSchema),
 		timeoutMs: timeoutMs * 2,
 		retryable: true,
@@ -609,7 +609,7 @@ export function createWebFetchTool(
 					async (request): Promise<ToolOperationResult> => {
 						try {
 							const content = await withTimeout(
-								executor(request.url, request.prompt, context),
+								executor(request.url, request.prompt ?? "", context),
 								timeoutMs,
 								`Web fetch timed out after ${timeoutMs}ms`,
 							);
