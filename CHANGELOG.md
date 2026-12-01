@@ -1,5 +1,11 @@
 # Changelog
 
+## [4.2.42] - 2026-12-01 16:40
+
+### Fixed
+
+- `ActionButtons.tsx`: Fixed the `Proceed While Running` 5-minute (300s) countdown not starting or displaying on the SDK `foreground_command_running` path (`primaryAction === "proceed_while_running"`), restored `AUTO_PROCEED_MAX_SECONDS` to `300`, and stabilized the timer effect dependencies with refs so streaming updates do not reset the countdown.
+
 ## [4.2.40] - 2026-12-01 11:45
 
 ### Changed

@@ -7,7 +7,7 @@ import { useOrchestratorState } from "../../../../../hooks/useOrchestratorState"
 import { type ButtonActionType, getButtonConfigFromState } from "../../shared/buttonConfig"
 import type { ButtonActionInvocation, ChatState, DraftSnapshot, MessageHandlers } from "../../types/chatTypes"
 
-const AUTO_PROCEED_MAX_SECONDS = 240
+const AUTO_PROCEED_MAX_SECONDS = 300
 
 function formatCountdown(totalSeconds: number): string {
 	const clamped = Math.max(0, totalSeconds)
@@ -129,10 +129,17 @@ export const ActionButtons: React.FC<ActionButtonsProps> = ({ task, messages, ch
 
 	const canInteract = Boolean(task) && buttonConfig.enableButtons && !isProcessing && !messageHandlers.recoveryActionInFlight
 
+	const handleActionClickRef = useRef(handleActionClick)
+	handleActionClickRef.current = handleActionClick
+	const primaryActionRef = useRef(buttonConfig.primaryAction)
+	primaryActionRef.current = buttonConfig.primaryAction
+	const getDraftSnapshotRef = useRef(getDraftSnapshot)
+	getDraftSnapshotRef.current = getDraftSnapshot
+
 	useEffect(() => {
+		const isProceedAction = buttonConfig.primaryAction === "proceed" || buttonConfig.primaryAction === "proceed_while_running"
 		const shouldAutoProceed =
-			buttonConfig.primaryAction === "proceed" &&
-			(orchestratorState.enabled || buttonConfig.primaryText === "Proceed While Running")
+			isProceedAction && (orchestratorState.enabled || buttonConfig.primaryText === "Proceed While Running")
 		if (!shouldAutoProceed || !canInteract) {
 			setAutoProceedSecondsLeft(null)
 			return
@@ -143,7 +150,10 @@ export const ActionButtons: React.FC<ActionButtonsProps> = ({ task, messages, ch
 			setAutoProceedSecondsLeft((prev) => {
 				if (prev === null || prev <= 1) {
 					window.clearInterval(timer)
-					handleActionClick(createActionInvocation("proceed", getDraftSnapshot))
+					const action = primaryActionRef.current
+					if (action) {
+						handleActionClickRef.current(createActionInvocation(action, getDraftSnapshotRef.current))
+					}
 					return 0
 				}
 				return prev - 1
@@ -151,7 +161,7 @@ export const ActionButtons: React.FC<ActionButtonsProps> = ({ task, messages, ch
 		}, 1000)
 
 		return () => window.clearInterval(timer)
-	}, [orchestratorState.enabled, buttonConfig.primaryAction, canInteract, handleActionClick, getDraftSnapshot])
+	}, [orchestratorState.enabled, buttonConfig.primaryAction, buttonConfig.primaryText, canInteract])
 
 	if (!task) {
 		return null
@@ -176,7 +186,7 @@ export const ActionButtons: React.FC<ActionButtonsProps> = ({ task, messages, ch
 					onClick={() => handleActionClick(createActionInvocation(primaryAction, getDraftSnapshot))}
 					type="button">
 					{primaryText}
-					{autoProceedSecondsLeft !== null && primaryAction === "proceed"
+					{autoProceedSecondsLeft !== null && (primaryAction === "proceed" || primaryAction === "proceed_while_running")
 						? ` (${formatCountdown(autoProceedSecondsLeft)})`
 						: ""}
 				</button>
