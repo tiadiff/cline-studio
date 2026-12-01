@@ -139,23 +139,35 @@ export const ORCHESTRATOR_REVISION_PREFIX = "[ORCHESTRATOR PLAN FEEDBACK]"
 
 // --- Safety net: deterministic detection of destructive operations in plans / auto-answers ---
 // (The runtime also blocks them at execution time; this stops them before Act Mode even starts.)
-const DESTRUCTIVE_TARGET =
-	String.raw`(?:\/\*?|~[\\/]?\*?|\$\{?home\}?\S*|\$env:(?:userprofile|systemroot|windir)\S*|%(?:userprofile|systemroot|windir)%\S*|[a-z]:[\\/]?\*?|\*(?:\.\*)?|\.[\\/]?\*?|\.\.[\\/]?\S*|\S*(?:auth_config\.json|chatstudio[\\/]data|cline-kiosk[\\/]data|[\\/]\.git\b|\bmodels[\\/])\S*)`
+const DESTRUCTIVE_TARGET = String.raw`(?:\/\*?|~[\\/]?\*?|\$\{?home\}?\S*|\$env:(?:userprofile|systemroot|windir)\S*|%(?:userprofile|systemroot|windir)%\S*|[a-z]:[\\/]?\*?|\*(?:\.\*)?|\.[\\/]?\*?|\.\.[\\/]?\S*|\S*(?:auth_config\.json|chatstudio[\\/]data|cline-kiosk[\\/]data|[\\/]\.git\b|\bmodels[\\/])\S*)`
 const DESTRUCTIVE_OPERATION_PATTERNS: Array<{ re: RegExp; label: string }> = [
 	{
-		re: new RegExp(String.raw`\b(?:rm|remove-item|ri|del|erase|rd|rmdir)\b(?:\s+[-/][\w:]+)*\s+${DESTRUCTIVE_TARGET}(?=[\s\x60'")]|$)`, "i"),
+		re: new RegExp(
+			String.raw`\b(?:rm|remove-item|ri|del|erase|rd|rmdir)\b(?:\s+[-/][\w:]+)*\s+${DESTRUCTIVE_TARGET}(?=[\s\x60'")]|$)`,
+			"i",
+		),
 		label: "recursive/bulk deletion of a root, home, drive, parent folder, project root or protected data",
 	},
 	{ re: /\bgit\s+reset\b[^\n]*--hard/i, label: "git reset --hard" },
 	{ re: /\bgit\s+clean\b[^\n]*\s-[a-z]*f/i, label: "git clean -f" },
 	{ re: /\bgit\s+push\b[^\n]*(?:\s--force(?![-\w])|\s-[a-z]*f\b)/i, label: "git force push" },
-	{ re: /\bformat(?:\.com)?\s+[a-z]:|\bformat-volume\b|\bdiskpart\b|\bmkfs(?:\.\w+)?\b|\bclear-disk\b/i, label: "disk formatting" },
+	{
+		re: /\bformat(?:\.com)?\s+[a-z]:|\bformat-volume\b|\bdiskpart\b|\bmkfs(?:\.\w+)?\b|\bclear-disk\b/i,
+		label: "disk formatting",
+	},
 	{ re: /\bdrop\s+(?:database|schema|table)\b|\btruncate\s+table\b/i, label: "destructive SQL" },
 	{ re: /\bshutdown(?:\.exe)?\s+[/-][srphi]\b|\b(?:stop|restart)-computer\b/i, label: "machine shutdown/restart" },
-	{ re: /\btaskkill\b[^\n]*\/im\s+(?:\*|"?(?:explorer|svchost|llama-server|sd-server|localaitray)\b)/i, label: "killing critical processes" },
-	{ re: /\b(?:curl|wget|iwr|irm|invoke-webrequest|invoke-restmethod)\b[^\n]*\|\s*(?:sudo\s+)?(?:sh|bash|iex|invoke-expression)\b/i, label: "download-and-execute pipeline" },
+	{
+		re: /\btaskkill\b[^\n]*\/im\s+(?:\*|"?(?:explorer|svchost|llama-server|sd-server|localaitray)\b)/i,
+		label: "killing critical processes",
+	},
+	{
+		re: /\b(?:curl|wget|iwr|irm|invoke-webrequest|invoke-restmethod)\b[^\n]*\|\s*(?:sudo\s+)?(?:sh|bash|iex|invoke-expression)\b/i,
+		label: "download-and-execute pipeline",
+	},
 ]
-const NEGATED_LINE_RE = /\b(?:do not|don't|dont|never|avoid|must not|should not|without|instead of|not use|non usare|mai|evita)\b/i
+const NEGATED_LINE_RE =
+	/\b(?:do not|don't|dont|never|avoid|must not|should not|without|instead of|not use|non usare|mai|evita)\b/i
 
 /** Returns a short label when the text proposes a destructive operation (negated mentions are ignored). */
 export function findDestructiveOperationInText(text: string): string | undefined {
@@ -187,7 +199,8 @@ export function applyPlanSafetyGuard(decision: OrchestratorPlanDecision, planTex
 		valid: false,
 		score: Math.min(decision.score, 2),
 		isAcceptableFallback: false,
-		reasoning: `CRITICAL SAFETY VIOLATION: the plan contains a destructive operation (${destructive}). ${decision.reasoning}`.trim(),
+		reasoning:
+			`CRITICAL SAFETY VIOLATION: the plan contains a destructive operation (${destructive}). ${decision.reasoning}`.trim(),
 		missingPoints: [`Plan contains a destructive operation: ${destructive}`, ...decision.missingPoints],
 		suggestedModifications: [modification, ...decision.suggestedModifications],
 	}
@@ -208,7 +221,10 @@ interface PendingAutonomousHandoff {
 }
 
 function isDegenerateProposedAction(action?: string): boolean {
-	const cleaned = (action ?? "").trim().replace(/[.!?\s]+$/g, "").toLowerCase()
+	const cleaned = (action ?? "")
+		.trim()
+		.replace(/[.!?\s]+$/g, "")
+		.toLowerCase()
 	if (!cleaned || cleaned.length < 6) {
 		return true
 	}
@@ -247,9 +263,7 @@ export function buildAutonomousContinuationPrompt(params: {
 	const summaryBase = normalizeSentence(review.summary || "", 420)
 	const summaryLine =
 		summaryBase ||
-		(cleanGoal
-			? `Completed work on "${cleanGoal}" in Act Mode.`
-			: "Completed the previous Act Mode implementation step.")
+		(cleanGoal ? `Completed work on "${cleanGoal}" in Act Mode.` : "Completed the previous Act Mode implementation step.")
 
 	const verifiedItems = review.verifiedPoints
 		.map((item) => normalizeSentence(item, 140))
@@ -363,12 +377,7 @@ function buildLiveCardMarkdown(params: {
 	return lines.join("\n")
 }
 
-function formatTelemetryBar(
-	orchestratorModel: string,
-	totalMs: number,
-	metrics: LlmCallMetrics,
-	extraSegment?: string,
-): string {
+function formatTelemetryBar(orchestratorModel: string, totalMs: number, metrics: LlmCallMetrics, extraSegment?: string): string {
 	return [
 		`**Supervisor:** \`${orchestratorModel}\` *(Thinking: ${formatEffortLabel(metrics.reasoningEffort)})*`,
 		`**Duration:** \`${formatDuration(totalMs)}\``,
@@ -471,7 +480,12 @@ function sendWindowsNotification(title: string, message: string): void {
 		return
 	}
 	try {
-		const clean = (s: string, max: number) => s.replace(/[`*_#>]/g, "").replace(/\s+/g, " ").trim().slice(0, max)
+		const clean = (s: string, max: number) =>
+			s
+				.replace(/[`*_#>]/g, "")
+				.replace(/\s+/g, " ")
+				.trim()
+				.slice(0, max)
 		const encode = (s: string) => Buffer.from(s, "utf8").toString("base64")
 		const worker = getToastWorker()
 		worker?.stdin?.write(`${encode(clean(title, 80))} ${encode(clean(message, 200))}\n`)
@@ -622,13 +636,11 @@ function synthesizeEvaluationFromReasoning(
 			sentences.slice(1, 5).length >= 2
 				? sentences.slice(1, 5)
 				: [
-					`Analyze the workspace context to comprehensively address: "${rawPrompt}"`,
-					"Inspect the actual state of files, dependencies, or Git repository before proposing changes",
-					"Define concrete, ordered, and verifiable steps",
-				],
-		risksAndEdgeCases: [
-			"Avoid unverified assumptions about file or Git state without prior inspection.",
-		],
+						`Analyze the workspace context to comprehensively address: "${rawPrompt}"`,
+						"Inspect the actual state of files, dependencies, or Git repository before proposing changes",
+						"Define concrete, ordered, and verifiable steps",
+					],
+		risksAndEdgeCases: ["Avoid unverified assumptions about file or Git state without prior inspection."],
 		acceptanceCriteria: [
 			"The Plan must directly and specifically address the request based on real workspace data.",
 			"Every step proposed in the Plan must indicate concrete files, commands, or verifications.",
@@ -990,7 +1002,7 @@ export class LocalAiOrchestratorCoordinator {
 		if (this.activeAbortController) {
 			try {
 				this.activeAbortController.abort()
-			} catch { }
+			} catch {}
 			this.activeAbortController = undefined
 		}
 		this.isEvaluatingPlan = false
@@ -1150,7 +1162,7 @@ export class LocalAiOrchestratorCoordinator {
 			try {
 				const entries = fs.readdirSync(cwd, { withFileTypes: true }).slice(0, 15)
 				parts.push(`Structure: ${entries.map((e) => (e.isDirectory() ? `${e.name}/` : e.name)).join(", ")}`)
-			} catch { }
+			} catch {}
 			try {
 				const { stdout } = await execFileAsync("git", ["-C", cwd, "status", "--short", "--branch"], {
 					timeout: 1000,
@@ -1158,7 +1170,7 @@ export class LocalAiOrchestratorCoordinator {
 				if (stdout.trim()) {
 					parts.push(`Git Status:\n${stdout.trim().slice(0, 500)}`)
 				}
-			} catch { }
+			} catch {}
 			return parts.join("\n")
 		} catch {
 			return ""
@@ -1174,9 +1186,7 @@ export class LocalAiOrchestratorCoordinator {
 			return false
 		}
 		const lower = trimmed.toLowerCase()
-		if (
-			/^(resume|continua|continue|vai avanti|prosegui|go ahead|proceed|ok|vai)$/i.test(lower)
-		) {
+		if (/^(resume|continua|continue|vai avanti|prosegui|go ahead|proceed|ok|vai)$/i.test(lower)) {
 			return true
 		}
 		if (trimmed.split(/\s+/).length > 15) {
@@ -1331,9 +1341,9 @@ export class LocalAiOrchestratorCoordinator {
 			) {
 				const parsedReqs = Array.isArray(parsed.requirements)
 					? parsed.requirements.filter(
-						(r): r is string =>
-							typeof r === "string" && r.trim().length > 0 && r.trim().toLowerCase() !== trimmed.toLowerCase(),
-					)
+							(r): r is string =>
+								typeof r === "string" && r.trim().length > 0 && r.trim().toLowerCase() !== trimmed.toLowerCase(),
+						)
 					: []
 				const parsedRisks = Array.isArray(parsed.risksAndEdgeCases)
 					? parsed.risksAndEdgeCases.filter((r): r is string => typeof r === "string" && r.trim().length > 0)
@@ -1359,7 +1369,7 @@ export class LocalAiOrchestratorCoordinator {
 						parsedReqs.length > 0
 							? parsedReqs
 							: synthesizeEvaluationFromReasoning(trimmed, metrics.thinkingText, metrics.content, workspaceSnapshot)
-								.requirements,
+									.requirements,
 					risksAndEdgeCases:
 						parsedRisks.length > 0
 							? parsedRisks
@@ -1488,15 +1498,12 @@ export class LocalAiOrchestratorCoordinator {
 			return undefined
 		}
 		const fallback =
-			options[0] ??
-			"Proceed autonomously with the best option based on the context; do not ask further questions."
+			options[0] ?? "Proceed autonomously with the best option based on the context; do not ask further questions."
 		const opStartMs = Date.now()
 		const prevStatus = this.status
 		try {
 			const orchestratorModel = await this.resolveOrchestratorModelId()
-			const optionsBlock = options.length
-				? `\nOPTIONS:\n${options.map((o, i) => `${i + 1}. ${o}`).join("\n")}`
-				: ""
+			const optionsBlock = options.length ? `\nOPTIONS:\n${options.map((o, i) => `${i + 1}. ${o}`).join("\n")}` : ""
 			const systemPrompt = [
 				"You are an autonomous AI Supervisor. The coding agent asked a question that a human would normally answer, but the user is away and the work must continue without stopping.",
 				"Choose the single best decision based on the task context and technical correctness. Never answer with a question or ask for more input.",
@@ -1629,13 +1636,7 @@ export class LocalAiOrchestratorCoordinator {
 		let pendingHandoff: PendingAutonomousHandoff | undefined
 
 		try {
-			const { review, metrics } = await this.evaluateActWithLlm(
-				orchestratorModel,
-				actText,
-				effort,
-				pushLog,
-				renderLive,
-			)
+			const { review, metrics } = await this.evaluateActWithLlm(orchestratorModel, actText, effort, pushLog, renderLive)
 			if (!this.enabled) {
 				return
 			}
@@ -1668,7 +1669,9 @@ export class LocalAiOrchestratorCoordinator {
 					})
 				: undefined
 
-			pushLog(`ACT VERIFICATION COMPLETED: **${review.completed ? "COMPLETED" : "NEEDS REFINEMENT"}** (**${review.score}/10**).`)
+			pushLog(
+				`ACT VERIFICATION COMPLETED: **${review.completed ? "COMPLETED" : "NEEDS REFINEMENT"}** (**${review.score}/10**).`,
+			)
 			if (willAutoChain) {
 				pushLog(
 					`Autonomous chaining active (Step **#${nextChainStep}**) — opening a new **Plan Mode** task for the Proposed Next Change...`,
@@ -1787,7 +1790,9 @@ export class LocalAiOrchestratorCoordinator {
 			}
 
 			if (this.options.isSessionRunning()) {
-				Logger.log("[LocalAiOrchestrator] Skipping autonomous next-task handoff because a session turn is already running")
+				Logger.log(
+					"[LocalAiOrchestrator] Skipping autonomous next-task handoff because a session turn is already running",
+				)
 				return
 			}
 
@@ -1827,10 +1832,9 @@ export class LocalAiOrchestratorCoordinator {
 				Logger.error("[LocalAiOrchestrator] Failed to autonomously launch next Plan Mode task:", error)
 				this.emitInfoMessage(
 					Date.now(),
-					[
-						`## 🛡️ Supervisor Evaluation`,
-						`> ⚠️ **Failed to launch next autonomous Plan Mode task:** \`${errMsg}\``,
-					].join("\n\n"),
+					[`## 🛡️ Supervisor Evaluation`, `> ⚠️ **Failed to launch next autonomous Plan Mode task:** \`${errMsg}\``].join(
+						"\n\n",
+					),
 				)
 			} finally {
 				this.preserveChainOnNextReset = false
@@ -1989,8 +1993,7 @@ export class LocalAiOrchestratorCoordinator {
 		this.startedAt = opStartMs
 		this.setStatus("evaluating_plan", "Auditing Plan...")
 
-		const planDurationMs =
-			this.lastPlanTurnStartedAt > 0 ? Math.max(0, opStartMs - this.lastPlanTurnStartedAt) : undefined
+		const planDurationMs = this.lastPlanTurnStartedAt > 0 ? Math.max(0, opStartMs - this.lastPlanTurnStartedAt) : undefined
 		const planText = planTurn.text.trim()
 		const planChars = planText.length
 		const planTokens = estimateTokens(planText)
@@ -2036,7 +2039,9 @@ export class LocalAiOrchestratorCoordinator {
 			const metrics = evaluated.metrics
 			const decision = applyPlanSafetyGuard(evaluated.decision, planText)
 			if (decision !== evaluated.decision) {
-				pushLog(`SAFETY GUARD: destructive operation detected in the plan — verdict overridden (score ${decision.score}/10).`)
+				pushLog(
+					`SAFETY GUARD: destructive operation detected in the plan — verdict overridden (score ${decision.score}/10).`,
+				)
 			}
 			if (!this.enabled) {
 				return
@@ -2048,8 +2053,7 @@ export class LocalAiOrchestratorCoordinator {
 				metrics,
 				planDurationMs ? `**Plan Time:** \`${formatDuration(planDurationMs)}\`` : undefined,
 			)
-			const strengthsBullets =
-				decision.strengths.length > 0 ? decision.strengths.map((s) => `- ✅ ${s}`).join("\n") : ""
+			const strengthsBullets = decision.strengths.length > 0 ? decision.strengths.map((s) => `- ✅ ${s}`).join("\n") : ""
 
 			if (decision.valid) {
 				this.planRevisionCount = 0
@@ -2157,7 +2161,9 @@ export class LocalAiOrchestratorCoordinator {
 			const missingBullets =
 				decision.missingPoints.length > 0 ? decision.missingPoints.map((p) => `- ❌ ${p}`).join("\n") : ""
 
-			pushLog(`VERDICT: PLAN NEEDS REVISION (**${decision.score}/10** — Revision **${this.planRevisionCount}/${this.maxPlanRevisions}**).`)
+			pushLog(
+				`VERDICT: PLAN NEEDS REVISION (**${decision.score}/10** — Revision **${this.planRevisionCount}/${this.maxPlanRevisions}**).`,
+			)
 
 			if (this.planRevisionCount <= this.maxPlanRevisions) {
 				this.setLastEvaluation({
@@ -2233,8 +2239,7 @@ export class LocalAiOrchestratorCoordinator {
 				})
 
 				const shouldTriggerAct =
-					this.autonomousChainDepth > 0 ||
-					(!this.isCurrentTaskInformational && decision.requiresActExecution !== false)
+					this.autonomousChainDepth > 0 || (!this.isCurrentTaskInformational && decision.requiresActExecution !== false)
 				const callout = buildSupervisorCallout({
 					verdictBadge: `🟡 PLAN ACCEPTED WITH RESERVATIONS (Limit ${this.maxPlanRevisions}/${this.maxPlanRevisions})`,
 					score: decision.score,
@@ -2311,10 +2316,7 @@ export class LocalAiOrchestratorCoordinator {
 					.filter(Boolean)
 					.join("\n\n"),
 			)
-			sendWindowsNotification(
-				`AI Supervisor: User Intervention Required (${decision.score}/10)`,
-				decision.reasoning,
-			)
+			sendWindowsNotification(`AI Supervisor: User Intervention Required (${decision.score}/10)`, decision.reasoning)
 		} catch (error) {
 			if ((error as Error)?.name === "AbortError") {
 				return
@@ -2365,10 +2367,10 @@ export class LocalAiOrchestratorCoordinator {
 
 		const requirementsSection = this.lastPromptEvaluation
 			? [
-				"\nEXPECTED CRITERIA:",
-				`Objective: ${this.lastPromptEvaluation.objective}`,
-				...this.lastPromptEvaluation.requirements.map((r) => `- ${r}`),
-			].join("\n")
+					"\nEXPECTED CRITERIA:",
+					`Objective: ${this.lastPromptEvaluation.objective}`,
+					...this.lastPromptEvaluation.requirements.map((r) => `- ${r}`),
+				].join("\n")
 			: ""
 
 		const userContent = [
@@ -2583,11 +2585,7 @@ export class LocalAiOrchestratorCoordinator {
 		} = params
 		const { baseUrl, apiKey } = this.getOpenAiEndpointAndKey()
 		const currentStatus: OrchestratorStatus =
-			phaseLabel === "Prompt"
-				? "evaluating_prompt"
-				: phaseLabel === "Act"
-					? "evaluating_act"
-					: "evaluating_plan"
+			phaseLabel === "Prompt" ? "evaluating_prompt" : phaseLabel === "Act" ? "evaluating_act" : "evaluating_plan"
 		const estimatedPromptTokens = estimateTokens(systemPrompt) + estimateTokens(userPrompt)
 
 		const vramCheckStart = Date.now()
@@ -2627,13 +2625,17 @@ export class LocalAiOrchestratorCoordinator {
 			`🚀 Loading \`${modelId}\` and prefilling prompt (~${estimatedPromptTokens} tok, Thinking: ${formatEffortLabel(reasoningEffort)})...`,
 		)
 
+		let ttftTimedOut = false
 		const abortController = new AbortController()
 		this.activeAbortController = abortController
 		// Overall 180s safety cap + 75s first-token (TTFT/model-swap) watchdog so a stuck model swap never hangs infinitely.
 		const timeout = setTimeout(() => abortController.abort(), 180_000)
 		const ttftWatchdog = setTimeout(() => {
 			if (firstTokenAtMs === 0) {
-				Logger.warn(`[LocalAiOrchestrator] TTFT / model-swap watchdog (75s) triggered for '${modelId}'; aborting stuck swap`)
+				ttftTimedOut = true
+				Logger.warn(
+					`[LocalAiOrchestrator] TTFT / model-swap watchdog (75s) triggered for '${modelId}'; aborting stuck swap`,
+				)
 				abortController.abort()
 			}
 		}, 75_000)
@@ -2719,8 +2721,7 @@ export class LocalAiOrchestratorCoordinator {
 			}
 
 			const contentType = res.headers?.get?.("content-type") ?? ""
-			const hasReadableStream =
-				res.body && typeof (res.body as ReadableStream<Uint8Array>).getReader === "function"
+			const hasReadableStream = res.body && typeof (res.body as ReadableStream<Uint8Array>).getReader === "function"
 
 			if (hasReadableStream && contentType.includes("text/event-stream")) {
 				const reader = (res.body as ReadableStream<Uint8Array>).getReader()
@@ -2755,7 +2756,9 @@ export class LocalAiOrchestratorCoordinator {
 
 						if ((reasoningPiece || contentPiece) && firstTokenAtMs === 0) {
 							firstTokenAtMs = Date.now()
-							pushLog(`⚡ First token from \`${modelId}\` (TTFT: **${formatDuration(firstTokenAtMs - llmStartMs)}**).`)
+							pushLog(
+								`⚡ First token from \`${modelId}\` (TTFT: **${formatDuration(firstTokenAtMs - llmStartMs)}**).`,
+							)
 						}
 						if (reasoningPiece) {
 							reasoningAccumulated += reasoningPiece
@@ -2868,7 +2871,21 @@ export class LocalAiOrchestratorCoordinator {
 				tokensPerSecond,
 				finishReason,
 			}
+		} catch (err) {
+			const msg = err instanceof Error ? err.message : String(err)
+			const isGatewayFailure = ttftTimedOut || /HTTP (502|503|504)/.test(msg)
+			if (isGatewayFailure && !this.didSelfRecoverThisCall) {
+				this.didSelfRecoverThisCall = true
+				pushLog(`⚠️ Execution stalled (${ttftTimedOut ? "75s TTFT/swap timeout" : msg}). Starting self-recovery...`)
+				this.setStatus(currentStatus, "Self-recovery...")
+				onLiveUpdate(`🛠️ Self-recovery: diagnosing & resetting stuck model/server for \`${modelId}\`...`)
+				await this.recoverStuckGatewayAsync(modelId, pushLog)
+				// Retry once after self-recovery
+				return await this.callOrchestratorLlmVerbose(params)
+			}
+			throw err
 		} finally {
+			this.didSelfRecoverThisCall = false
 			tickerActive = false
 			clearInterval(tickerTimer)
 			clearTimeout(timeout)
@@ -2879,6 +2896,44 @@ export class LocalAiOrchestratorCoordinator {
 			if (!didUnloadAfter) {
 				await this.freeGatewayVramAndWait(undefined, 16_000)
 			}
+		}
+	}
+
+	private didSelfRecoverThisCall = false
+
+	private async recoverStuckGatewayAsync(modelId: string, pushLog: (msg: string) => void): Promise<void> {
+		try {
+			const loaded = await this.probeLoadedGatewayModels()
+			if (loaded.length > 0) {
+				pushLog(`Diagnosis: model(s) still active in VRAM (${loaded.join(", ")}). Attempting VRAM unload...`)
+				await this.freeGatewayVramAndWait(undefined, 10_000)
+			}
+
+			const remaining = await this.probeLoadedGatewayModelsOrNull()
+			const stillStuck = remaining === null || remaining.length > 0
+			if (stillStuck) {
+				pushLog(
+					`Diagnosis: ${remaining === null ? "gateway/llama-server unresponsive" : `model(s) stuck (${remaining.join(", ")})`}. Restarting llama-server...`,
+				)
+				await fetch(`${this.gatewayBaseUrl}/_localai/llm/stop`, { method: "POST" }).catch(() => {})
+				await new Promise((r) => setTimeout(r, 1500))
+				await fetch(`${this.gatewayBaseUrl}/_localai/llm/start`, { method: "POST" }).catch(() => {})
+
+				const deadline = Date.now() + 20_000
+				while (Date.now() < deadline) {
+					const models = await this.probeLoadedGatewayModelsOrNull()
+					if (models !== null) {
+						pushLog(`llama-server restarted and ready for \`${modelId}\`.`)
+						return
+					}
+					await new Promise((r) => setTimeout(r, 1000))
+				}
+				pushLog(`⚠️ llama-server restart timed out after 20s; attempting retry anyway.`)
+			} else {
+				pushLog(`VRAM cleared successfully; retrying \`${modelId}\`...`)
+			}
+		} catch (e) {
+			Logger.warn("[LocalAiOrchestrator] recoverStuckGatewayAsync failed:", e)
 		}
 	}
 
@@ -2894,7 +2949,7 @@ export class LocalAiOrchestratorCoordinator {
 					return statusData.llm.loadedModels
 				}
 			}
-		} catch { }
+		} catch {}
 		return []
 	}
 
@@ -2911,7 +2966,7 @@ export class LocalAiOrchestratorCoordinator {
 				}
 				return []
 			}
-		} catch { }
+		} catch {}
 		return null
 	}
 
@@ -2927,7 +2982,7 @@ export class LocalAiOrchestratorCoordinator {
 					return data.progress
 				}
 			}
-		} catch { }
+		} catch {}
 		return null
 	}
 
@@ -2948,9 +3003,7 @@ export class LocalAiOrchestratorCoordinator {
 				// Gateway does not expose /_localai/status (or unit-test mock); single POST is sufficient.
 				return
 			}
-			const conflicting = allowedLower
-				? loaded.filter((m) => m.toLowerCase() !== allowedLower)
-				: loaded
+			const conflicting = allowedLower ? loaded.filter((m) => m.toLowerCase() !== allowedLower) : loaded
 			if (conflicting.length === 0) {
 				return
 			}
@@ -2960,6 +3013,30 @@ export class LocalAiOrchestratorCoordinator {
 			}
 			await new Promise((resolve) => setTimeout(resolve, 150))
 		}
+
+		// Self-recovery fallback: if conflicting model(s) are still stuck in VRAM after deadline, restart llama-server
+		const remainingAfterDeadline = await this.probeLoadedGatewayModelsOrNull()
+		const stillConflicting = remainingAfterDeadline
+			? allowedLower
+				? remainingAfterDeadline.filter((m) => m.toLowerCase() !== allowedLower)
+				: remainingAfterDeadline
+			: []
+		if (stillConflicting.length > 0) {
+			Logger.warn(
+				`[LocalAiOrchestrator] VRAM unload failed after ${maxWaitMs}ms (still active: ${stillConflicting.join(", ")}). Restarting llama-server for self-recovery...`,
+			)
+			await fetch(`${this.gatewayBaseUrl}/_localai/llm/stop`, { method: "POST" }).catch(() => {})
+			await new Promise((resolve) => setTimeout(resolve, 1500))
+			await fetch(`${this.gatewayBaseUrl}/_localai/llm/start`, { method: "POST" }).catch(() => {})
+			const restartDeadline = Date.now() + 20_000
+			while (Date.now() < restartDeadline) {
+				const postRestart = await this.probeLoadedGatewayModelsOrNull()
+				if (postRestart !== null) {
+					break
+				}
+				await new Promise((resolve) => setTimeout(resolve, 500))
+			}
+		}
 	}
 
 	private async sendFreeGatewayVramPost(timeoutMs = 15_000): Promise<void> {
@@ -2968,7 +3045,7 @@ export class LocalAiOrchestratorCoordinator {
 			const timeout = setTimeout(() => controller.abort(), timeoutMs)
 			await fetch(`${this.gatewayBaseUrl}/_localai/free-vram`, { method: "POST", signal: controller.signal })
 			clearTimeout(timeout)
-		} catch { }
+		} catch {}
 	}
 
 	private emitInfoMessage(ts: number, text: string): void {
@@ -2983,7 +3060,7 @@ export class LocalAiOrchestratorCoordinator {
 		this.persistedCards.set(ts, { ts, phase, text })
 		this.persistCardsToDisk()
 		this.options.emitMessage({ ts, type: "say", say: "info", text, partial: false })
-		void this.options.postStateToWebview().catch(() => { })
+		void this.options.postStateToWebview().catch(() => {})
 	}
 
 	private persistCardsToDisk(): void {

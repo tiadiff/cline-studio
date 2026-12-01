@@ -2177,6 +2177,154 @@ export function withEmptyResponseRetry(
 	});
 }
 
+function resolveLocalGatewayRoot(baseUrl: string | undefined): string | undefined {
+	if (!baseUrl) return undefined;
+	try {
+		const parsed = new URL(baseUrl);
+		const host = parsed.hostname.toLowerCase();
+		if (host === "127.0.0.1" || host === "localhost" || host === "::1") {
+			return parsed.origin;
+		}
+	} catch {
+		// ignore malformed URL
+	}
+	return undefined;
+}
+
+function isRecoverableLocalGatewayError(message: string | undefined): boolean {
+	if (!message) return false;
+	return /(502|503|504|gateway_timeout|timeout|timed out|TTFT\/model-swap|ECONNREFUSED|ECONNRESET|fetch failed|NoOutputGeneratedError)/i.test(
+		message,
+	);
+}
+
+async function probeLocalGatewayStatus(gatewayRoot: string): Promise<{
+	llm?: { state?: string; loadedModels?: string[] };
+	sd?: { state?: string; modelState?: string };
+} | null> {
+	try {
+		const ctrl = new AbortController();
+		const timer = setTimeout(() => ctrl.abort(), 2500);
+		const res = await fetch(`${gatewayRoot}/_localai/status`, {
+			signal: ctrl.signal,
+		});
+		clearTimeout(timer);
+		if (!res.ok) return null;
+		return (await res.json()) as {
+			llm?: { state?: string; loadedModels?: string[] };
+			sd?: { state?: string; modelState?: string };
+		};
+	} catch {
+		return null;
+	}
+}
+
+async function probeLocalGatewayPromptProgress(
+	gatewayRoot: string,
+): Promise<number | null> {
+	try {
+		const ctrl = new AbortController();
+		const timer = setTimeout(() => ctrl.abort(), 1000);
+		const res = await fetch(`${gatewayRoot}/_localai/prompt_progress`, {
+			signal: ctrl.signal,
+		});
+		clearTimeout(timer);
+		if (!res.ok) return null;
+		const data = (await res.json()) as { progress?: number | null };
+		return typeof data?.progress === "number" ? data.progress : null;
+	} catch {
+		return null;
+	}
+}
+
+async function recoverLocalAiGateway(
+	gatewayRoot: string,
+	modelId: string,
+	log: GatewayProviderContext["logger"] | undefined,
+	reason: string,
+	forceRestart: boolean,
+): Promise<void> {
+	log?.log(
+		`[ai-sdk] LocalAI self-recovery starting for "${modelId}" (reason: ${reason})`,
+	);
+	const initialStatus = await probeLocalGatewayStatus(gatewayRoot);
+	const loadedBefore = initialStatus?.llm?.loadedModels ?? [];
+	const sdStateBefore = initialStatus?.sd?.modelState ?? "unknown";
+	log?.log(
+		`[ai-sdk] LocalAI diagnosis: llm.state=${initialStatus?.llm?.state ?? "unreachable"}, loadedModels=[${loadedBefore.join(", ")}], sd.modelState=${sdStateBefore}`,
+	);
+
+	try {
+		const ctrl = new AbortController();
+		const timer = setTimeout(() => ctrl.abort(), 12_000);
+		await fetch(`${gatewayRoot}/_localai/free-vram`, {
+			method: "POST",
+			signal: ctrl.signal,
+		});
+		clearTimeout(timer);
+	} catch {
+		// ignore free-vram timeout; fallback restart below handles stuck server
+	}
+
+	const unloadDeadline = Date.now() + 10_000;
+	let cleared = false;
+	while (Date.now() < unloadDeadline) {
+		const status = await probeLocalGatewayStatus(gatewayRoot);
+		if (
+			status?.llm?.loadedModels &&
+			status.llm.loadedModels.length === 0 &&
+			status.sd?.modelState !== "ready" &&
+			status.sd?.modelState !== "loading"
+		) {
+			cleared = true;
+			break;
+		}
+		await new Promise((r) => setTimeout(r, 400));
+	}
+
+	// If VRAM didn't clear OR the request stalled even with empty loadedModels (e.g. llama-server deadlocked during load),
+	// restart llama-server as fallback.
+	if (!cleared || forceRestart || initialStatus === null) {
+		log?.log(
+			`[ai-sdk] LocalAI self-recovery restarting llama-server (cleared=${cleared}, forceRestart=${forceRestart})...`,
+		);
+		await fetch(`${gatewayRoot}/_localai/llm/stop`, { method: "POST" }).catch(
+			() => {},
+		);
+		await new Promise((r) => setTimeout(r, 1500));
+		await fetch(`${gatewayRoot}/_localai/llm/start`, { method: "POST" }).catch(
+			() => {},
+		);
+
+		const restartDeadline = Date.now() + 25_000;
+		while (Date.now() < restartDeadline) {
+			const status = await probeLocalGatewayStatus(gatewayRoot);
+			if (status?.llm?.state === "running") {
+				try {
+					const ctrl = new AbortController();
+					const t = setTimeout(() => ctrl.abort(), 2000);
+					const modelsRes = await fetch(`${gatewayRoot}/v1/models`, {
+						signal: ctrl.signal,
+					});
+					clearTimeout(t);
+					if (modelsRes.ok) {
+						log?.log(
+							`[ai-sdk] LocalAI llama-server restarted and ready for "${modelId}".`,
+						);
+						return;
+					}
+				} catch {
+					// keep polling until /v1/models responds
+				}
+			}
+			await new Promise((r) => setTimeout(r, 700));
+		}
+		log?.log(
+			`[ai-sdk] LocalAI llama-server restart wait timed out after 25s; proceeding to retry anyway.`,
+		);
+	}
+}
+
 function createAiSdkProvider(
 	defaultKind: ProviderModuleKind,
 ): GatewayProviderFactory {
@@ -2186,75 +2334,154 @@ function createAiSdkProvider(
 			// Keep native and local CLI transports authoritative for their models.
 			const kind = resolveModelProviderKind(defaultKind, context);
 			const log = context.logger;
-			let stream: AiSdkStreamResult | undefined;
-			const capturedError: { current: CapturedStreamError | undefined } = {
-				current: undefined,
-			};
-			let recordTraceError: ((error: unknown) => Promise<void>) | undefined;
-			let getAiSdkCallId: (() => string | undefined) | undefined;
-			let reportedError: CapturedStreamError | undefined;
-			const reportError = async (
-				captured: CapturedStreamError,
-				operation = "provider.stream",
-			) => {
-				if (reportedError === captured) return;
-				// Explicit user/steering cancellation is not a provider failure.
-				if (
-					request.signal?.aborted &&
-					!isTimeoutReason(request.signal.reason) &&
-					!isTimeoutReason(captured.error)
-				)
-					return;
-				reportedError = captured;
-				const runtimeContext = buildAiSdkRuntimeContext(request, context);
-				const correlation = Object.fromEntries(
-					[
-						"runId",
-						"agentId",
-						"sessionId",
-						"conversationId",
-						"modelRequestId",
-						"iteration",
-					].flatMap((key) =>
-						runtimeContext[key] === undefined
-							? []
-							: [[key, runtimeContext[key]]],
-					),
-				);
-				if (log?.error) {
-					log.error("[ai-sdk] provider error", {
-						...correlation,
-						providerId: request.providerId,
+			const localGatewayRoot = resolveLocalGatewayRoot(config.baseUrl);
+			const maxAttempts = localGatewayRoot ? 2 : 1;
+
+			for (let attempt = 0; attempt < maxAttempts; attempt++) {
+				let stream: AiSdkStreamResult | undefined;
+				const capturedError: { current: CapturedStreamError | undefined } = {
+					current: undefined,
+				};
+				let recordTraceError: ((error: unknown) => Promise<void>) | undefined;
+				let getAiSdkCallId: (() => string | undefined) | undefined;
+				let reportedError: CapturedStreamError | undefined;
+				const reportError = async (
+					captured: CapturedStreamError,
+					operation = "provider.stream",
+				) => {
+					if (reportedError === captured) return;
+					// Explicit user/steering cancellation is not a provider failure.
+					if (
+						request.signal?.aborted &&
+						!isTimeoutReason(request.signal.reason) &&
+						!isTimeoutReason(captured.error)
+					)
+						return;
+					reportedError = captured;
+					const runtimeContext = buildAiSdkRuntimeContext(request, context);
+					const correlation = Object.fromEntries(
+						[
+							"runId",
+							"agentId",
+							"sessionId",
+							"conversationId",
+							"modelRequestId",
+							"iteration",
+						].flatMap((key) =>
+							runtimeContext[key] === undefined
+								? []
+								: [[key, runtimeContext[key]]],
+						),
+					);
+					if (log?.error) {
+						log.error("[ai-sdk] provider error", {
+							...correlation,
+							providerId: request.providerId,
+							error: captured.error,
+							severity: "error",
+						});
+					} else {
+						log?.log(`[ai-sdk] provider error: ${captured.message}`, {
+							providerId: request.providerId,
+							severity: "error",
+						});
+					}
+					captured.reported = captureSdkError(context.telemetry, {
+						component: "llms",
+						operation,
 						error: captured.error,
+						errorMessage: captured.baseMessage,
 						severity: "error",
+						handled: true,
+						context: {
+							...correlation,
+							aiSdkCallId: getAiSdkCallId?.(),
+							errorPhase: captured.phase,
+							errorTurnRetryable: captured.retryable,
+							providerId: request.providerId,
+							modelId: request.modelId,
+							providerKind: kind,
+							requestId: captured.requestId,
+						},
 					});
-				} else {
-					log?.log(`[ai-sdk] provider error: ${captured.message}`, {
-						providerId: request.providerId,
-						severity: "error",
-					});
+					await recordTraceError?.(captured.error);
+				};
+
+				const attemptAbortController = new AbortController();
+				const onExternalAbort = () => {
+					attemptAbortController.abort(request.signal?.reason);
+				};
+				if (request.signal) {
+					if (request.signal.aborted) {
+						attemptAbortController.abort(request.signal.reason);
+					} else {
+						request.signal.addEventListener("abort", onExternalAbort, {
+							once: true,
+						});
+					}
 				}
-				captured.reported = captureSdkError(context.telemetry, {
-					component: "llms",
-					operation,
-					error: captured.error,
-					errorMessage: captured.baseMessage,
-					severity: "error",
-					handled: true,
-					context: {
-						...correlation,
-						aiSdkCallId: getAiSdkCallId?.(),
-						errorPhase: captured.phase,
-						errorTurnRetryable: captured.retryable,
-						providerId: request.providerId,
-						modelId: request.modelId,
-						providerKind: kind,
-						requestId: captured.requestId,
-					},
-				});
-				await recordTraceError?.(captured.error);
-			};
-			try {
+
+				let sawFirstToken = false;
+				let stalledReason: string | undefined;
+				let lastProgressAtMs = Date.now();
+				let lastProgressVal: number | null = null;
+				let probingProgress = false;
+				let ttftWatchdogTimer: ReturnType<typeof setInterval> | undefined;
+
+				if (localGatewayRoot && attempt === 0) {
+					ttftWatchdogTimer = setInterval(async () => {
+						if (
+							sawFirstToken ||
+							attemptAbortController.signal.aborted ||
+							probingProgress
+						) {
+							return;
+						}
+						const idleMs = Date.now() - lastProgressAtMs;
+						if (idleMs >= 20_000) {
+							probingProgress = true;
+							try {
+								const progress =
+									await probeLocalGatewayPromptProgress(localGatewayRoot);
+								if (progress !== null && progress !== lastProgressVal) {
+									lastProgressVal = progress;
+									lastProgressAtMs = Date.now();
+									return;
+								}
+							} finally {
+								probingProgress = false;
+							}
+						}
+						if (Date.now() - lastProgressAtMs >= 75_000) {
+							stalledReason = `TTFT/model-swap watchdog (75s) triggered for "${request.modelId}"`;
+							log?.log(`[ai-sdk] ${stalledReason}; aborting stalled swap`);
+							if (ttftWatchdogTimer) {
+								clearInterval(ttftWatchdogTimer);
+								ttftWatchdogTimer = undefined;
+							}
+							attemptAbortController.abort(new Error(stalledReason));
+						}
+					}, 5000);
+				}
+
+				const cleanupAttempt = () => {
+					if (ttftWatchdogTimer) {
+						clearInterval(ttftWatchdogTimer);
+						ttftWatchdogTimer = undefined;
+					}
+					if (request.signal) {
+						request.signal.removeEventListener("abort", onExternalAbort);
+					}
+				};
+
+				let shouldRetry = false;
+				let recoveryReason: string | undefined;
+				let forceRestartOnRecover = false;
+				try {
+					const effectiveRequest = {
+						...request,
+						signal: attemptAbortController.signal,
+					};
 				const provider = await createProviderModule(
 					kind,
 					{
@@ -2423,7 +2650,7 @@ function createAiSdkProvider(
 							messages: messages as never,
 							...(useSystemOption ? { system: systemPrompt } : {}),
 							...(tools ? { tools } : {}),
-							abortSignal: request.signal,
+							abortSignal: effectiveRequest.signal,
 							maxRetries: MODEL_REQUEST_MAX_RETRIES,
 							experimental_repairToolCall: repairMalformedToolCall as never,
 							telemetry: {
@@ -2478,7 +2705,7 @@ function createAiSdkProvider(
 				// upfront or Bun/Node will surface them as unhandled rejections.
 				suppressDanglingStreamPromises(stream);
 
-				yield* emitAiSdkEvents(
+				for await (const ev of emitAiSdkEvents(
 					stream,
 					modelToolRequest,
 					context,
@@ -2486,22 +2713,80 @@ function createAiSdkProvider(
 					capturedError,
 					modelToolAdapters,
 					reportError,
-				);
+				)) {
+					if (
+						ev.type === "text-delta" ||
+						ev.type === "reasoning-delta" ||
+						ev.type === "tool-call-delta"
+					) {
+						if (!sawFirstToken) {
+							sawFirstToken = true;
+							if (ttftWatchdogTimer) {
+								clearInterval(ttftWatchdogTimer);
+								ttftWatchdogTimer = undefined;
+							}
+						}
+					}
+					if (
+						ev.type === "finish" &&
+						ev.reason === "error" &&
+						localGatewayRoot &&
+						attempt === 0 &&
+						!sawFirstToken &&
+						!request.signal?.aborted &&
+						(stalledReason !== undefined ||
+							isRecoverableLocalGatewayError(ev.error))
+					) {
+						shouldRetry = true;
+						recoveryReason = stalledReason ?? ev.error ?? "gateway_stream_error";
+						forceRestartOnRecover = stalledReason !== undefined;
+						break;
+					}
+					yield ev;
+				}
 			} catch (error) {
 				suppressDanglingStreamPromises(stream);
 				// Prefer the real provider error captured in onError over the generic
 				// NoOutputGeneratedError that the AI SDK throws when 0 steps are recorded.
 				const captured =
 					capturedError.current ?? captureStreamError(error, "request_start");
-				await reportError(captured, "provider.create_or_stream");
-				yield {
-					type: "finish",
-					reason: "error",
-					error: captured.message,
-					errorClass: captured.errorClass,
-					errorRetryable: captured.retryable,
-					errorReported: captured.reported,
-				};
+				if (
+					localGatewayRoot &&
+					attempt === 0 &&
+					!sawFirstToken &&
+					!request.signal?.aborted &&
+					(stalledReason !== undefined ||
+						isRecoverableLocalGatewayError(captured.message))
+				) {
+					shouldRetry = true;
+					recoveryReason = stalledReason ?? captured.message;
+					forceRestartOnRecover = stalledReason !== undefined;
+				} else {
+					await reportError(captured, "provider.create_or_stream");
+					yield {
+						type: "finish",
+						reason: "error",
+						error: captured.message,
+						errorClass: captured.errorClass,
+						errorRetryable: captured.retryable,
+						errorReported: captured.reported,
+					};
+				}
+			} finally {
+				cleanupAttempt();
+			}
+
+			if (shouldRetry && localGatewayRoot) {
+				await recoverLocalAiGateway(
+					localGatewayRoot,
+					request.modelId,
+					log,
+					recoveryReason ?? "stalled",
+					forceRestartOnRecover,
+				);
+				continue;
+			}
+			return;
 			}
 		},
 	});
