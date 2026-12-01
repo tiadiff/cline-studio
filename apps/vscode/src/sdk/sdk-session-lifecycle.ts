@@ -201,7 +201,11 @@ export class SdkSessionLifecycle {
 		const pendingStop = this.pendingStops.get(sessionId)
 		if (pendingStop) {
 			Logger.log(`[SdkController] Waiting for session ${sessionId} to stop before restarting it`)
-			await pendingStop
+			const settled = await this.waitForStop(pendingStop, 5000)
+			if (!settled) {
+				Logger.warn(`[SdkController] Pending stop for session ${sessionId} timed out after 5000ms; proceeding`)
+				this.pendingStops.delete(sessionId)
+			}
 		}
 	}
 

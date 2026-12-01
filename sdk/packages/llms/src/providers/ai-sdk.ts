@@ -2334,7 +2334,9 @@ function createAiSdkProvider(
 			// Keep native and local CLI transports authoritative for their models.
 			const kind = resolveModelProviderKind(defaultKind, context);
 			const log = context.logger;
-			const localGatewayRoot = resolveLocalGatewayRoot(config.baseUrl);
+			const localGatewayRoot = resolveLocalGatewayRoot(
+				config.baseUrl ?? context.config?.baseUrl,
+			);
 			const maxAttempts = localGatewayRoot ? 2 : 1;
 
 			for (let attempt = 0; attempt < maxAttempts; attempt++) {
@@ -2427,6 +2429,13 @@ function createAiSdkProvider(
 				let lastProgressVal: number | null = null;
 				let probingProgress = false;
 				let ttftWatchdogTimer: ReturnType<typeof setInterval> | undefined;
+				const attemptStartMs = Date.now();
+
+				if (localGatewayRoot) {
+					log?.log(
+						`[ai-sdk] Starting stream for "${request.modelId}" via ${localGatewayRoot} (attempt ${attempt + 1}/${maxAttempts})`,
+					);
+				}
 
 				if (localGatewayRoot && attempt === 0) {
 					ttftWatchdogTimer = setInterval(async () => {
@@ -2438,7 +2447,7 @@ function createAiSdkProvider(
 							return;
 						}
 						const idleMs = Date.now() - lastProgressAtMs;
-						if (idleMs >= 20_000) {
+						if (idleMs >= 15_000) {
 							probingProgress = true;
 							try {
 								const progress =
@@ -2452,8 +2461,8 @@ function createAiSdkProvider(
 								probingProgress = false;
 							}
 						}
-						if (Date.now() - lastProgressAtMs >= 75_000) {
-							stalledReason = `TTFT/model-swap watchdog (75s) triggered for "${request.modelId}"`;
+						if (Date.now() - lastProgressAtMs >= 45_000) {
+							stalledReason = `TTFT/model-swap watchdog (45s) triggered for "${request.modelId}"`;
 							log?.log(`[ai-sdk] ${stalledReason}; aborting stalled swap`);
 							if (ttftWatchdogTimer) {
 								clearInterval(ttftWatchdogTimer);
@@ -2461,7 +2470,7 @@ function createAiSdkProvider(
 							}
 							attemptAbortController.abort(new Error(stalledReason));
 						}
-					}, 5000);
+					}, 4000);
 				}
 
 				const cleanupAttempt = () => {
@@ -2721,6 +2730,11 @@ function createAiSdkProvider(
 					) {
 						if (!sawFirstToken) {
 							sawFirstToken = true;
+							if (localGatewayRoot) {
+								log?.log(
+									`[ai-sdk] First token from "${request.modelId}" in ${((Date.now() - attemptStartMs) / 1000).toFixed(1)}s`,
+								);
+							}
 							if (ttftWatchdogTimer) {
 								clearInterval(ttftWatchdogTimer);
 								ttftWatchdogTimer = undefined;
