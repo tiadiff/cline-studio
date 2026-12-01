@@ -1,5 +1,11 @@
 # Changelog
 
+## [4.2.40] - 2026-12-01 11:45
+
+### Changed
+
+- `ActionButtons.tsx`: Reduced the auto-proceed countdown from 5 minutes (300s) to a maximum of 4 minutes (240s) and enabled it for `Proceed While Running` even when the AI Orchestrator is off, automatically triggering `proceed` when the timer reaches zero.
+
 ## [4.2.38] - 2026-12-01 11:31
 
 ### Fixed

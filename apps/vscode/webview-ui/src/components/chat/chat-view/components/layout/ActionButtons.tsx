@@ -7,7 +7,7 @@ import { useOrchestratorState } from "../../../../../hooks/useOrchestratorState"
 import { type ButtonActionType, getButtonConfigFromState } from "../../shared/buttonConfig"
 import type { ButtonActionInvocation, ChatState, DraftSnapshot, MessageHandlers } from "../../types/chatTypes"
 
-const ORCHESTRATOR_AUTO_PROCEED_SECONDS = 300
+const AUTO_PROCEED_MAX_SECONDS = 240
 
 function formatCountdown(totalSeconds: number): string {
 	const clamped = Math.max(0, totalSeconds)
@@ -130,12 +130,15 @@ export const ActionButtons: React.FC<ActionButtonsProps> = ({ task, messages, ch
 	const canInteract = Boolean(task) && buttonConfig.enableButtons && !isProcessing && !messageHandlers.recoveryActionInFlight
 
 	useEffect(() => {
-		if (!orchestratorState.enabled || buttonConfig.primaryAction !== "proceed" || !canInteract) {
+		const shouldAutoProceed =
+			buttonConfig.primaryAction === "proceed" &&
+			(orchestratorState.enabled || buttonConfig.primaryText === "Proceed While Running")
+		if (!shouldAutoProceed || !canInteract) {
 			setAutoProceedSecondsLeft(null)
 			return
 		}
 
-		setAutoProceedSecondsLeft(ORCHESTRATOR_AUTO_PROCEED_SECONDS)
+		setAutoProceedSecondsLeft(AUTO_PROCEED_MAX_SECONDS)
 		const timer = window.setInterval(() => {
 			setAutoProceedSecondsLeft((prev) => {
 				if (prev === null || prev <= 1) {
