@@ -150,6 +150,8 @@ export class VscodeSessionHost implements SdkSessionHost {
 			const extraTools = await createVscodeExtraTools(options.mcpHub, {
 				cwd: inputWithRemoteConfig.config.cwd,
 				mode: inputWithRemoteConfig.config.mode,
+				providerId: inputWithRemoteConfig.config.providerId,
+				modelId: inputWithRemoteConfig.config.modelId,
 				getTerminalManager: options.getTerminalManager,
 				vscodeTerminalExecutionMode: getEffectiveTerminalExecutionMode(requestedTerminalExecutionMode),
 				foregroundCommands: options.foregroundCommands,

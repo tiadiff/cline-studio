@@ -595,7 +595,7 @@ export function createWebFetchTool(
 
 	return createTool<FetchWebContentInput, ToolOperationResult[]>({
 		name: "fetch_web_content",
-		description: "Fetch URLs and extract info matching each prompt.",
+		description: "Fetch direct URLs (use web_search for search queries, never fetch search engine or guessed URLs repeatedly).",
 		inputSchema: zodToJsonSchema(FetchWebContentInputSchema),
 		timeoutMs: timeoutMs * 2,
 		retryable: true,

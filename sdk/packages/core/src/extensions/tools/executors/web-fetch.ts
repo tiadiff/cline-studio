@@ -95,6 +95,39 @@ function htmlToText(html: string): string {
  * )
  * ```
  */
+function isSearchEngineOrBlockedPage(parsedUrl: URL, extractedText: string): string | undefined {
+	const host = parsedUrl.hostname.toLowerCase();
+	const pathAndQuery = `${parsedUrl.pathname}${parsedUrl.search}`.toLowerCase();
+
+	if (
+		((host.includes("google.") ||
+			host.includes("bing.com") ||
+			host.includes("duckduckgo.com") ||
+			host.includes("search.yahoo.com") ||
+			host.includes("startpage.com")) &&
+			(parsedUrl.searchParams.has("q") ||
+				parsedUrl.searchParams.has("p") ||
+				parsedUrl.pathname.startsWith("/search"))) ||
+		((host.endsWith("reddit.com") ||
+			host.endsWith("gitlab.com") ||
+			host.endsWith("github.com")) &&
+			parsedUrl.pathname.includes("/search"))
+	) {
+		return "Search result pages require JavaScript or anti-bot verification and cannot be scraped via fetch_web_content. Call the `web_search` tool with your query keywords instead of fetching search URLs.";
+	}
+
+	if (
+		extractedText.length < 1500 &&
+		/enable javascript|please verify you are a human|just a moment\.\.\.|access denied|discord app|invite invalid/i.test(
+			extractedText,
+		)
+	) {
+		return "This page is JS-gated, requires login/captcha, or returned no readable content. Do not keep guessing URLs on this site; use `web_search` with specific keywords instead.";
+	}
+
+	return undefined;
+}
+
 export function createWebFetchExecutor(
 	options: WebFetchExecutorOptions = {},
 ): WebFetchExecutor {
@@ -125,6 +158,11 @@ export function createWebFetchExecutor(
 			throw new Error(
 				`Invalid protocol: ${parsedUrl.protocol}. Only http and https are supported.`,
 			);
+		}
+
+		const earlySearchReason = isSearchEngineOrBlockedPage(parsedUrl, "");
+		if (earlySearchReason) {
+			throw new Error(earlySearchReason);
 		}
 
 		// Create abort controller for timeout
@@ -212,6 +250,10 @@ export function createWebFetchExecutor(
 				contentType.includes("application/xhtml")
 			) {
 				content = htmlToText(text);
+				const blockedReason = isSearchEngineOrBlockedPage(parsedUrl, content);
+				if (blockedReason) {
+					throw new Error(blockedReason);
+				}
 			} else if (contentType.includes("application/json")) {
 				try {
 					const json = JSON.parse(text);

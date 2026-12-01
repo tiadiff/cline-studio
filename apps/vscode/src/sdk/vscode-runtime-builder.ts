@@ -1,4 +1,5 @@
-import { createMcpTools, type McpResourceReadResult, type McpToolAnnotations } from "@cline/core"
+import { createMcpTools, isModelToolEnabledGlobally, type McpResourceReadResult, type McpToolAnnotations } from "@cline/core"
+import { supportsModelTool } from "@cline/llms"
 import type { AgentMode, AgentTool, AgentToolContext } from "@cline/shared"
 import type { VscodeTerminalManager } from "@/hosts/vscode/terminal/VscodeTerminalManager"
 import type { McpHub } from "@/services/mcp/McpHub"
@@ -9,6 +10,7 @@ import type { SdkForegroundCommandCoordinator } from "./sdk-foreground-command-c
 import { createVscodeCodeSymbolsTool } from "./vscode-code-symbols-tool"
 import { createVscodeListFilesTool } from "./vscode-list-files-tool"
 import { createVscodeRunCommandsTool, VSCODE_FOREGROUND_RUN_COMMANDS_TIMEOUT_MS } from "./vscode-run-commands-tool"
+import { createVscodeWebSearchTool } from "./vscode-web-search-tool"
 
 interface McpToolDescriptor {
 	name: string
@@ -76,6 +78,10 @@ export interface VscodeExtraToolsOptions {
 	cwd?: string
 	/** Session mode the tools are built for; a mode switch rebuilds the session. */
 	mode?: AgentMode
+	/** Active provider ID for the session (used to skip custom `web_search` when provider hosts it natively). */
+	providerId?: string
+	/** Active model ID for the session. */
+	modelId?: string
 	/**
 	 * Lazy factory for the VscodeTerminalManager.
 	 * When provided, the custom `run_commands` tool replaces the SDK's
@@ -124,6 +130,13 @@ export async function createVscodeExtraTools(mcpHub: McpHub, options: VscodeExtr
 			cwd: workspaceCwd,
 		}),
 	]
+
+	const hasNativeProviderWebSearch =
+		Boolean(options.providerId) &&
+		supportsModelTool({ providerId: options.providerId ?? "", modelId: options.modelId ?? "" }, "web_search")
+	if (!hasNativeProviderWebSearch && isModelToolEnabledGlobally("web_search")) {
+		tools.push(createVscodeWebSearchTool())
+	}
 
 	// Add the custom run_commands tool when a terminal manager is available.
 	// This replaces the SDK's built-in run_commands, which is suppressed via
