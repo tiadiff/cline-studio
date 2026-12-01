@@ -9,7 +9,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { AgentToolContext } from "@cline/shared";
 import { getFileIndex } from "../../../services/workspace";
-import type { SearchExecutor } from "../types";
+import type { SearchExecutor, SearchQueryOptions } from "../types";
 import { MAX_LINE_CHARS, MAX_SEARCH_OUTPUT_CHARS } from "./output-limits";
 
 /**
@@ -45,6 +45,12 @@ export interface SearchExecutorOptions {
 	maxResults?: number;
 
 	/**
+	 * Maximum matches returned per file in ripgrep
+	 * @default 10
+	 */
+	maxMatchesPerFile?: number;
+
+	/**
 	 * Number of context lines before and after match
 	 * @default 2
 	 */
@@ -71,6 +77,9 @@ const DEFAULT_INCLUDE_EXTENSIONS = [
 	"yaml",
 	"yml",
 	"toml",
+	"ini",
+	"cfg",
+	"conf",
 	"py",
 	"rb",
 	"php",
@@ -81,6 +90,11 @@ const DEFAULT_INCLUDE_EXTENSIONS = [
 	"java",
 	"kt",
 	"swift",
+	"cs",
+	"csproj",
+	"sln",
+	"xaml",
+	"xml",
 	"c",
 	"cpp",
 	"h",
@@ -92,12 +106,18 @@ const DEFAULT_INCLUDE_EXTENSIONS = [
 	"vue",
 	"svelte",
 	"twig",
+	"jinja",
+	"j2",
 	"sql",
+	"proto",
+	"graphql",
 	"sh",
 	"bash",
 	"zsh",
 	"fish",
 	"ps1",
+	"bat",
+	"cmd",
 	"env",
 	"gitignore",
 	"dockerignore",
@@ -171,25 +191,72 @@ function checkRipgrepAvailable(): Promise<boolean> {
 	});
 }
 
+function globPatternToRegex(pattern: string): RegExp {
+	const escaped = pattern
+		.replace(/[.+^${}()|[\]\\]/g, "\\$&")
+		.replace(/\*\*/g, "__DOUBLE_STAR__")
+		.replace(/\*/g, "[^/]*")
+		.replace(/\?/g, "[^/]")
+		.replace(/__DOUBLE_STAR__/g, ".*");
+	return new RegExp(`^${escaped}$`, "i");
+}
+
+function matchesGlobFilter(relativePath: string, glob?: string): boolean {
+	if (!glob) {
+		return true;
+	}
+	const trimmed = glob.trim();
+	if (!trimmed) {
+		return true;
+	}
+	const negated = trimmed.startsWith("!");
+	const rawPattern = (negated ? trimmed.slice(1) : trimmed).replace(/\\/g, "/");
+	if (!rawPattern) {
+		return true;
+	}
+	const normalizedPath = relativePath.replace(/\\/g, "/");
+	const baseName = path.posix.basename(normalizedPath);
+	const regex = globPatternToRegex(rawPattern);
+	const matched = rawPattern.includes("/")
+		? regex.test(normalizedPath)
+		: regex.test(baseName) || regex.test(normalizedPath);
+	return negated ? !matched : matched;
+}
+
+function formatRgLine(raw: string | undefined): string {
+	return (raw ?? "").replace(/\r?\n$/, "").slice(0, MAX_LINE_CHARS);
+}
+
 function searchWithRipgrep(
 	query: string,
 	cwd: string,
 	maxResults: number,
+	maxMatchesPerFile: number,
 	contextLines: number,
 	timeoutMs: number = 5000,
 	abortSignal?: AbortSignal,
+	options?: SearchQueryOptions,
 ): Promise<SearchMatch[] | null> {
 	return new Promise((resolve) => {
-		const child = spawn(
-			"rg",
-			["--json", `--context=${contextLines}`, "--max-count=1", "-i", query],
-			{
-				cwd,
-				stdio: ["ignore", "pipe", "pipe"],
-				// Prevent a console window from flashing on Windows.
-				windowsHide: true,
-			},
-		);
+		const args = [
+			"--json",
+			`--context=${contextLines}`,
+			`--max-count=${maxMatchesPerFile}`,
+			"-i",
+		];
+		if (options?.glob) {
+			args.push("--glob", options.glob);
+		}
+		args.push("--", query);
+		if (options?.path) {
+			args.push(options.path);
+		}
+		const child = spawn("rg", args, {
+			cwd,
+			stdio: ["ignore", "pipe", "pipe"],
+			// Prevent a console window from flashing on Windows.
+			windowsHide: true,
+		});
 
 		let stdout = "";
 		let resolved = false;
@@ -242,6 +309,7 @@ function searchWithRipgrep(
 			if (code === 0 || code === 1) {
 				try {
 					const matches: SearchMatch[] = [];
+					const pendingLeadingContext = new Map<string, Array<{ line: number; text: string }>>();
 					// Drop the trailing partial event left behind by the stdout cap.
 					const lines = stdout
 						.slice(0, stdout.lastIndexOf("\n") + 1)
@@ -254,25 +322,62 @@ function searchWithRipgrep(
 						const json = JSON.parse(line);
 						if (json.type === "match") {
 							const matchData = json.data;
-							const contextLines: string[] = [];
+							const filePath: string = matchData.path.text;
+							const lineNumber: number = matchData.line_number;
+							const matchContext: string[] = [];
+
+							const leading = pendingLeadingContext.get(filePath);
+							if (leading && leading.length > 0) {
+								for (const entry of leading) {
+									if (
+										entry.line < lineNumber &&
+										lineNumber - entry.line <= contextLines
+									) {
+										matchContext.push(`  ${entry.line}: ${entry.text}`);
+									}
+								}
+								pendingLeadingContext.delete(filePath);
+							}
+
+							const lineText = formatRgLine(
+								matchData.lines?.text ?? matchData.line?.text,
+							);
+							if (lineText) {
+								matchContext.push(`> ${lineNumber}: ${lineText}`);
+							}
 
 							if (json.data.submatches && json.data.submatches.length > 0) {
 								const submatch = json.data.submatches[0];
 								matches.push({
-									file: matchData.path.text,
-									line: matchData.line_number,
+									file: filePath,
+									line: lineNumber,
 									column: (submatch?.start ?? 0) + 1,
 									match: submatch?.match?.text ?? "",
-									context: contextLines,
+									context: matchContext,
 								});
 							}
-						} else if (json.type === "context" && matches.length > 0) {
-							const lastMatch = matches[matches.length - 1];
-							const prefix =
-								json.data.line_number === lastMatch.line ? ">" : " ";
-							lastMatch.context.push(
-								`${prefix} ${json.data.line_number}: ${json.data.lines?.text ?? json.data.line?.text ?? ""}`,
+						} else if (json.type === "context") {
+							const filePath: string = json.data.path?.text ?? "";
+							const lineNumber: number = json.data.line_number;
+							const lineText = formatRgLine(
+								json.data.lines?.text ?? json.data.line?.text,
 							);
+							const lastMatch = matches[matches.length - 1];
+							if (
+								lastMatch &&
+								lastMatch.file === filePath &&
+								lineNumber > lastMatch.line &&
+								lineNumber - lastMatch.line <= contextLines
+							) {
+								lastMatch.context.push(`  ${lineNumber}: ${lineText}`);
+							} else if (filePath && contextLines > 0) {
+								const buf = pendingLeadingContext.get(filePath) ?? [];
+								buf.push({ line: lineNumber, text: lineText });
+								if (buf.length > contextLines) {
+									buf.shift();
+								}
+								pendingLeadingContext.set(filePath, buf);
+							}
 						}
 					}
 
@@ -336,6 +441,7 @@ export function createSearchExecutor(
 		includeExtensions = DEFAULT_INCLUDE_EXTENSIONS,
 		excludeDirs = DEFAULT_EXCLUDE_DIRS,
 		maxResults = 100,
+		maxMatchesPerFile = 10,
 		contextLines = 2,
 		maxDepth = 20,
 	} = options;
@@ -348,10 +454,38 @@ export function createSearchExecutor(
 		query: string,
 		cwd: string,
 		context: AgentToolContext,
+		searchOptions?: SearchQueryOptions,
 	): Promise<string> => {
 		// Check for abort before starting
 		if (context.signal?.aborted) {
 			throw new Error("Search operation aborted");
+		}
+
+		let resolvedSearchRoot = cwd;
+		let singleTargetFile: string | undefined;
+		let normalizedRgPath: string | undefined;
+		if (searchOptions?.path) {
+			const candidate = path.isAbsolute(searchOptions.path)
+				? path.normalize(searchOptions.path)
+				: path.resolve(cwd, searchOptions.path);
+			let stat: Awaited<ReturnType<typeof fs.stat>>;
+			try {
+				stat = await fs.stat(candidate);
+			} catch {
+				throw new Error(`Search path not found: ${searchOptions.path}`);
+			}
+			if (stat.isFile()) {
+				singleTargetFile = candidate;
+			} else if (stat.isDirectory()) {
+				resolvedSearchRoot = candidate;
+			} else {
+				throw new Error(`Search path is not a file or directory: ${searchOptions.path}`);
+			}
+			const relToCwd = path.relative(cwd, candidate);
+			normalizedRgPath =
+				relToCwd && !relToCwd.startsWith("..") && !path.isAbsolute(relToCwd)
+					? relToCwd
+					: candidate;
 		}
 
 		// Try ripgrep first if available
@@ -362,9 +496,14 @@ export function createSearchExecutor(
 				query,
 				cwd,
 				maxResults,
+				maxMatchesPerFile,
 				contextLines,
 				5000,
 				context.signal,
+				{
+					...(normalizedRgPath ? { path: normalizedRgPath } : {}),
+					...(searchOptions?.glob ? { glob: searchOptions.glob } : {}),
+				},
 			);
 		}
 
@@ -402,18 +541,26 @@ export function createSearchExecutor(
 		const matches: SearchMatch[] = [];
 		let totalFilesSearched = 0;
 
-		const fileList = await getFileIndex(cwd);
+		const fileList = singleTargetFile
+			? [path.relative(cwd, singleTargetFile).replace(/\\/g, "/")]
+			: await getFileIndex(resolvedSearchRoot);
 
 		// Search files from the fast index.
-		for (const relativePath of fileList) {
+		for (const indexedPath of fileList) {
 			// Check for abort signal
 			if (context.signal?.aborted) {
 				throw new Error("Search operation aborted");
 			}
 
+			const filePath = singleTargetFile
+				? singleTargetFile
+				: path.join(resolvedSearchRoot, indexedPath);
+			const relativePath = path.relative(cwd, filePath).replace(/\\/g, "/");
+
 			if (
+				!singleTargetFile &&
 				!shouldIncludeFile(
-					relativePath,
+					indexedPath,
 					excludeDirsSet,
 					includeExtensionsSet,
 					maxDepth,
@@ -421,11 +568,13 @@ export function createSearchExecutor(
 			) {
 				continue;
 			}
+			if (!matchesGlobFilter(relativePath, searchOptions?.glob)) {
+				continue;
+			}
 
 			if (matches.length >= maxResults) break;
 
 			totalFilesSearched++;
-			const filePath = path.join(cwd, relativePath);
 
 			try {
 				const content = await fs.readFile(filePath, "utf-8");

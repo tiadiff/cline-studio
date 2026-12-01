@@ -159,6 +159,8 @@ export type CoreCompactionStrategy = "basic" | "agentic";
 export interface CoreCompactionConfig {
 	enabled?: boolean;
 	strategy?: CoreCompactionStrategy;
+	/** Optional override for the utilization ratio (0..1) that triggers automatic compaction. */
+	triggerRatio?: number;
 	preserveRecentTokens?: number;
 	summarizer?: CoreCompactionSummarizerConfig;
 	compact?: (

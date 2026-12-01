@@ -112,6 +112,20 @@ export const SearchCodebaseInputSchema = z.object({
 	queries: z
 		.array(z.string())
 		.describe("Array of regex search queries to execute"),
+	path: z
+		.string()
+		.nullable()
+		.optional()
+		.describe(
+			"Optional relative or absolute subdirectory or file path to scope the search; omit or null for workspace root",
+		),
+	glob: z
+		.string()
+		.nullable()
+		.optional()
+		.describe(
+			"Optional file glob filter (e.g. '*.ts', '*.cs', '!*.test.ts') to narrow matched files",
+		),
 });
 
 /**
@@ -121,7 +135,11 @@ export const SearchCodebaseUnionInputSchema = z.union([
 	SearchCodebaseInputSchema,
 	z.array(z.string()),
 	z.string(),
-	z.object({ queries: z.string() }),
+	z.object({
+		queries: z.string(),
+		path: SearchCodebaseInputSchema.shape.path,
+		glob: SearchCodebaseInputSchema.shape.glob,
+	}),
 ]);
 
 const CommandInputSchema = z

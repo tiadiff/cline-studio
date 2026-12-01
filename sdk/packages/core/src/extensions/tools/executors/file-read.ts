@@ -79,18 +79,30 @@ function getAbortError(signal: AbortSignal): Error {
 	return new Error("File read was aborted");
 }
 
+function resolvePositiveLimit(value: unknown, fallback: number): number {
+	return typeof value === "number" && Number.isFinite(value) && value > 0
+		? Math.floor(value)
+		: fallback;
+}
+
 async function readTextWindow(
 	stream: Readable,
 	includeLineNumbers: boolean,
 	startLine: number | null | undefined,
 	endLine: number | null | undefined,
 	signal?: AbortSignal,
+	limits?: { maxLines?: number; maxChars?: number },
 ): Promise<string> {
 	if (signal?.aborted) {
 		stream.destroy();
 		throw getAbortError(signal);
 	}
 
+	const maxReadLines = resolvePositiveLimit(limits?.maxLines, MAX_READ_LINES);
+	const maxReadChars = resolvePositiveLimit(
+		limits?.maxChars,
+		MAX_READ_OUTPUT_CHARS,
+	);
 	const requestedStartLine = Math.max(startLine ?? 1, 1);
 	const requestedEndLine = endLine ?? Number.POSITIVE_INFINITY;
 	const hasFiniteEndLine = Number.isFinite(requestedEndLine);
@@ -103,8 +115,8 @@ async function readTextWindow(
 	let capped = false;
 	let approximateTotalLines = false;
 	const maxCapturedLineNumber = Number.isFinite(requestedEndLine)
-		? Math.min(requestedEndLine, requestedStartLine + MAX_READ_LINES - 1)
-		: requestedStartLine + MAX_READ_LINES - 1;
+		? Math.min(requestedEndLine, requestedStartLine + maxReadLines - 1)
+		: requestedStartLine + maxReadLines - 1;
 	const lineNumberPrefixChars = includeLineNumbers
 		? String(maxCapturedLineNumber).length + 3
 		: 0;
@@ -135,7 +147,7 @@ async function readTextWindow(
 			if (totalLines < requestedStartLine || capped) {
 				continue;
 			}
-			if (captured.length >= MAX_READ_LINES) {
+			if (captured.length >= maxReadLines) {
 				capped = true;
 				continue;
 			}
@@ -146,7 +158,7 @@ async function readTextWindow(
 			}
 
 			const nextChars = chars + line.length + lineNumberPrefixChars + 1;
-			if (nextChars > MAX_READ_OUTPUT_CHARS && captured.length > 0) {
+			if (nextChars > maxReadChars && captured.length > 0) {
 				capped = true;
 				continue;
 			}
@@ -215,6 +227,16 @@ export function createFileReadExecutor(
 
 	return async (request: ReadFileRequest, context: AgentToolContext) => {
 		const { path: filePath, start_line, end_line } = request;
+		const readWindowLimits = {
+			maxLines:
+				typeof context.metadata?.maxReadLines === "number"
+					? context.metadata.maxReadLines
+					: undefined,
+			maxChars:
+				typeof context.metadata?.maxReadOutputChars === "number"
+					? context.metadata.maxReadOutputChars
+					: undefined,
+		};
 		if (filePath.startsWith("cline://")) {
 			context.signal?.throwIfAborted();
 			const cache = context.metadata?.toolResultCache;
@@ -226,6 +248,7 @@ export function createFileReadExecutor(
 				start_line,
 				end_line,
 				context.signal,
+				readWindowLimits,
 			);
 		}
 		const initialPath = path.isAbsolute(filePath)
@@ -280,6 +303,7 @@ export function createFileReadExecutor(
 			start_line,
 			end_line,
 			context.signal,
+			readWindowLimits,
 		);
 	};
 }

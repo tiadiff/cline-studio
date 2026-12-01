@@ -2,9 +2,11 @@ import { createMcpTools, type McpResourceReadResult, type McpToolAnnotations } f
 import type { AgentMode, AgentTool, AgentToolContext } from "@cline/shared"
 import type { VscodeTerminalManager } from "@/hosts/vscode/terminal/VscodeTerminalManager"
 import type { McpHub } from "@/services/mcp/McpHub"
+import { filterMcpToolsByConfig } from "@/services/mcp/schemas"
 import { resolveMcpServerTimeoutMs } from "@/services/mcp/timeout"
 import { Logger } from "@/shared/services/Logger"
 import type { SdkForegroundCommandCoordinator } from "./sdk-foreground-command-coordinator"
+import { createVscodeListFilesTool } from "./vscode-list-files-tool"
 import { createVscodeRunCommandsTool, VSCODE_FOREGROUND_RUN_COMMANDS_TIMEOUT_MS } from "./vscode-run-commands-tool"
 
 interface McpToolDescriptor {
@@ -34,7 +36,8 @@ export class McpHubToolProvider {
 			return []
 		}
 
-		return (server.tools ?? []).map((tool) => ({
+		const filteredTools = filterMcpToolsByConfig(server.tools ?? [], server.config)
+		return filteredTools.map((tool) => ({
 			name: tool.name,
 			description: tool.description ?? undefined,
 			inputSchema: (tool.inputSchema as Record<string, unknown>) ?? {
@@ -110,7 +113,12 @@ export async function createVscodeExtraTools(mcpHub: McpHub, options: VscodeExtr
 	// No completion tool is exposed: the agent simply ends its turn with a text
 	// response, and the turn-end inference in message-translator.ts styles that
 	// final text as the completion feedback row.
-	const tools: AgentTool[] = [...mcpTools.flat()]
+	const tools: AgentTool[] = [
+		...mcpTools.flat(),
+		createVscodeListFilesTool({
+			cwd: options.cwd ?? process.cwd(),
+		}),
+	]
 
 	// Add the custom run_commands tool when a terminal manager is available.
 	// This replaces the SDK's built-in run_commands, which is suppressed via

@@ -1144,6 +1144,21 @@ export async function buildSessionConfig(input: SessionConfigInput): Promise<Cor
 		fetch: resolveProviderFetch(sdkProviderId, baseUrl),
 	}
 
+	const effectiveContextWindow =
+		positiveFiniteNumber(knownModels?.[modelId]?.maxInputTokens) ??
+		positiveFiniteNumber(knownModels?.[modelId]?.contextWindow) ??
+		positiveFiniteNumber(committedRuntimeModel?.overrides?.maxInputTokens) ??
+		positiveFiniteNumber(committedRuntimeModel?.modelInfo.maxInputTokens) ??
+		positiveFiniteNumber(committedRuntimeModel?.modelInfo.contextWindow)
+	const isConstrainedContextWindow =
+		effectiveContextWindow !== undefined && effectiveContextWindow >= 4_096 && effectiveContextWindow <= 65_536
+	const constrainedCompactionTuning = isConstrainedContextWindow
+		? {
+				triggerRatio: 0.78,
+				preserveRecentTokens: Math.max(2_048, Math.min(20_000, Math.floor(effectiveContextWindow * 0.25))),
+			}
+		: undefined
+
 	const config: CoreSessionConfig = {
 		providerId: sdkProviderId,
 		modelId,
@@ -1168,6 +1183,7 @@ export async function buildSessionConfig(input: SessionConfigInput): Promise<Cor
 					compaction: {
 						enabled: true,
 						strategy: compactionStrategy,
+						...(constrainedCompactionTuning ?? {}),
 					},
 				}
 			: {}),

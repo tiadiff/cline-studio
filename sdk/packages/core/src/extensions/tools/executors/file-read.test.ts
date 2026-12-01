@@ -403,4 +403,30 @@ describe("createFileReadExecutor", () => {
 			await fs.rm(dir, { recursive: true, force: true });
 		}
 	});
+
+	it("respects context.metadata maxReadLines and maxReadOutputChars for constrained windows", async () => {
+		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "agents-file-read-cap-"));
+		const filePath = path.join(dir, "long.ts");
+		await fs.writeFile(
+			filePath,
+			Array.from({ length: 500 }, (_, i) => `const line_${i + 1} = ${i + 1};`).join("\n"),
+			"utf-8",
+		);
+		try {
+			const readFile = createFileReadExecutor();
+			const result = await readFile(
+				{ path: filePath },
+				{
+					agentId: "agent-1",
+					conversationId: "conv-1",
+					iteration: 1,
+					metadata: { maxReadLines: 50, maxReadOutputChars: 10_000 },
+				},
+			);
+			expect(typeof result).toBe("string");
+			expect(result).toContain("Showing lines 1-50 of 500. Use start_line/end_line");
+		} finally {
+			await fs.rm(dir, { recursive: true, force: true });
+		}
+	});
 });

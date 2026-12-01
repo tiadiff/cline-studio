@@ -86,6 +86,8 @@ export interface MessageBuilderOptions {
 	) => { uri?: string } | undefined;
 	maxToolResultChars?: number;
 	maxFileContentChars?: number;
+	/** Optional explicit cap for read_files results independent of maxToolResultChars. */
+	maxReadResultChars?: number;
 	maxTotalTextBytes?: number;
 	mediaBudget?: MediaBudgetOptions;
 	maxAssistantTextChars?: number;
@@ -176,9 +178,14 @@ export class MessageBuilder {
 		// explicitly keeps its documented meaning (every tool result) and so
 		// bounds reads too.
 		this.maxReadResultChars =
-			options.maxToolResultChars === undefined
-				? this.maxFileContentChars
-				: Math.min(this.maxFileContentChars, this.maxToolResultChars);
+			options.maxReadResultChars !== undefined
+				? normalizePositiveLimit(
+						options.maxReadResultChars,
+						this.maxFileContentChars,
+					)
+				: options.maxToolResultChars === undefined
+					? this.maxFileContentChars
+					: Math.min(this.maxFileContentChars, this.maxToolResultChars);
 	}
 
 	resetConversationState(): void {

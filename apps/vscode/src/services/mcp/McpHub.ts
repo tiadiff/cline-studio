@@ -46,7 +46,7 @@ import { expandEnvironmentVariables } from "@/utils/envExpansion"
 import type { TelemetryService } from "../telemetry/TelemetryService"
 import { McpOAuthManager } from "./McpOAuthManager"
 import { StreamableHttpReconnectHandler } from "./StreamableHttpReconnectHandler"
-import { McpSettingsSchema, McpTimeoutSecondsSchema, ServerConfigSchema } from "./schemas"
+import { filterMcpToolsByConfig, McpSettingsSchema, McpTimeoutSecondsSchema, ServerConfigSchema } from "./schemas"
 import { updateMcpSettingsFile } from "./settingsLock"
 import { augmentMcpTimeoutError, resolveMcpServerTimeoutMs } from "./timeout"
 import type { McpConnection, McpServerConfig, Transport } from "./types"
@@ -1283,6 +1283,8 @@ export class McpHub {
 				// config with the file without restarting the server.
 				const currentConfig = JSON.parse(currentConnection.server.config)
 				currentConfig.autoApprove = config.autoApprove
+				currentConfig.enabledTools = config.enabledTools
+				currentConfig.disabledTools = config.disabledTools
 				currentConfig.timeout = config.timeout
 				currentConnection.server.config = JSON.stringify(currentConfig)
 			}
@@ -1371,6 +1373,8 @@ export class McpHub {
 				// Also update Cline-specific settings in the stored config
 				const currentConfig = JSON.parse(currentConnection.server.config)
 				currentConfig.autoApprove = config.autoApprove
+				currentConfig.enabledTools = config.enabledTools
+				currentConfig.disabledTools = config.disabledTools
 				currentConfig.timeout = config.timeout
 				currentConnection.server.config = JSON.stringify(currentConfig)
 			}
@@ -1412,6 +1416,8 @@ export class McpHub {
 		// serverGainedOAuthTokens in updateServerConnections.
 		const {
 			autoApprove: _oldAutoApprove,
+			enabledTools: _oldEnabledTools,
+			disabledTools: _oldDisabledTools,
 			remoteConfigured: _oldRemoteConfigured,
 			oauth: _oldOauth,
 			metadata: _oldMetadata,
@@ -1419,6 +1425,8 @@ export class McpHub {
 		} = oldConfig as McpServerConfig & { oauth?: unknown; metadata?: unknown }
 		const {
 			autoApprove: _newAutoApprove,
+			enabledTools: _newEnabledTools,
+			disabledTools: _newDisabledTools,
 			remoteConfigured: _newRemoteConfigured,
 			oauth: _newOauth,
 			metadata: _newMetadata,
@@ -2068,7 +2076,7 @@ export class McpHub {
 				continue
 			}
 			const timeoutMs = resolveMcpServerTimeoutMs(conn.server.config)
-			for (const tool of conn.server.tools ?? []) {
+			for (const tool of filterMcpToolsByConfig(conn.server.tools ?? [], conn.server.config)) {
 				entries.push(
 					stableJsonStringify([
 						conn.server.name,

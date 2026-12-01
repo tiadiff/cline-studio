@@ -355,4 +355,17 @@ describe("runtime memory result recovery", () => {
 			await resumed?.shutdown();
 		}
 	});
+
+	it("marks run_commands and search_codebase as cache-oversized so large outputs can be paged", () => {
+		const tools = createDefaultTools({
+			executors: {
+				readFile: createFileReadExecutor(),
+				search: async () => "",
+				bash: async () => "",
+			},
+		});
+		const byName = new Map(tools.map((t) => [t.name, t]));
+		expect(byName.get("run_commands")?.resultPolicy).toBe("cache-oversized");
+		expect(byName.get("search_codebase")?.resultPolicy).toBe("cache-oversized");
+	});
 });

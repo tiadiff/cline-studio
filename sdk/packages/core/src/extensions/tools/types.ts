@@ -56,17 +56,29 @@ export type FileReadExecutor = (
 ) => Promise<FileReadResultContent>;
 
 /**
+ * Optional scope/filter options for a codebase search query
+ */
+export interface SearchQueryOptions {
+	/** Optional relative or absolute subdirectory/file path to restrict search */
+	path?: string;
+	/** Optional glob pattern (e.g. "*.ts", "!*.test.ts") */
+	glob?: string;
+}
+
+/**
  * Executor for searching the codebase
  *
  * @param query - Regex pattern to search for
  * @param cwd - Current working directory for the search
  * @param context - Tool execution context
+ * @param options - Optional path/glob scoping
  * @returns Search results as a formatted string
  */
 export type SearchExecutor = (
 	query: string,
 	cwd: string,
 	context: AgentToolContext,
+	options?: SearchQueryOptions,
 ) => Promise<string>;
 
 /**

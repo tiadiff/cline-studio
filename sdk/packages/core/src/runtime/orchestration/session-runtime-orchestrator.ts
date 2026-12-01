@@ -113,6 +113,52 @@ export class SessionRunInProgressError extends Error {
 	}
 }
 
+const CONSTRAINED_CONTEXT_WINDOW_MIN = 4_096;
+const CONSTRAINED_CONTEXT_WINDOW_MAX = 65_536;
+
+interface ConstrainedContextBudgets {
+	maxToolResultChars: number;
+	maxFileContentChars: number;
+	maxReadOutputChars: number;
+	maxReadLines: number;
+	minOutdatedRewriteBytes: number;
+}
+
+function resolveConstrainedContextBudgets(
+	contextWindow: number | undefined,
+): ConstrainedContextBudgets | undefined {
+	if (
+		typeof contextWindow !== "number" ||
+		!Number.isFinite(contextWindow) ||
+		contextWindow < CONSTRAINED_CONTEXT_WINDOW_MIN ||
+		contextWindow > CONSTRAINED_CONTEXT_WINDOW_MAX
+	) {
+		return undefined;
+	}
+	const isUltraTight = contextWindow <= 16_384;
+	return {
+		maxToolResultChars: isUltraTight ? 4_000 : 6_000,
+		maxFileContentChars: isUltraTight ? 12_000 : 20_000,
+		maxReadOutputChars: isUltraTight ? 10_000 : 16_000,
+		maxReadLines: isUltraTight ? 250 : 400,
+		minOutdatedRewriteBytes: 4_096,
+	};
+}
+
+function resolveModelContextWindow(
+	modelInfo: ModelInfo | undefined,
+	config?: AgentConfig,
+): number | undefined {
+	const value =
+		modelInfo?.maxInputTokens ??
+		modelInfo?.contextWindow ??
+		config?.providerConfig?.modelInfo?.maxInputTokens ??
+		config?.providerConfig?.modelInfo?.contextWindow;
+	return typeof value === "number" && Number.isFinite(value) && value > 0
+		? value
+		: undefined;
+}
+
 function formatToolResultError(output: unknown): string {
 	if (typeof output === "string") {
 		return output;
@@ -438,7 +484,28 @@ export class SessionRuntime {
 		this.toolResultCache = new ToolResultCache(
 			config.sessionId ?? this.agentId,
 		);
-		const messageBuilderOptions = getMessageBuilderOptionsFromEnv();
+		const envMessageBuilderOptions = getMessageBuilderOptionsFromEnv();
+		const initialBudgets = resolveConstrainedContextBudgets(
+			resolveModelContextWindow(tryGetModelInfo(this.config), this.config),
+		);
+		const messageBuilderOptions = {
+			...(initialBudgets
+				? {
+						maxToolResultChars: initialBudgets.maxToolResultChars,
+						maxFileContentChars: initialBudgets.maxFileContentChars,
+						// Keep read_files' self-windowed output intact while tightening
+						// generic tool results (which now cache oversized payloads).
+						maxReadResultChars: initialBudgets.maxFileContentChars,
+						minOutdatedRewriteBytes: initialBudgets.minOutdatedRewriteBytes,
+					}
+				: {}),
+			...envMessageBuilderOptions,
+			// If an explicit env cap was supplied for maxToolResultChars, honor its
+			// documented behavior of bounding read results too.
+			...(envMessageBuilderOptions.maxToolResultChars !== undefined
+				? { maxReadResultChars: undefined }
+				: {}),
+		};
 		this.maxCachedResultChars =
 			messageBuilderOptions.maxToolResultChars ?? DEFAULT_MAX_TOOL_RESULT_CHARS;
 		this.messageBuilder = new MessageBuilder({
@@ -1019,6 +1086,9 @@ export class SessionRuntime {
 				providerId: this.config.providerId,
 				modelId: this.config.modelId,
 			});
+		const turnConstrainedBudgets = resolveConstrainedContextBudgets(
+			resolveModelContextWindow(modelInfo, this.config),
+		);
 		const runtimeConfig = createAgentRuntimeConfig({
 			agentConfig: this.config,
 			sessionId: this.config.sessionId,
@@ -1034,6 +1104,12 @@ export class SessionRuntime {
 			tools,
 			toolContextMetadata: {
 				modelSupportsImages: modelSupportsImageInput(modelInfo ?? {}),
+				...(turnConstrainedBudgets
+					? {
+							maxReadOutputChars: turnConstrainedBudgets.maxReadOutputChars,
+							maxReadLines: turnConstrainedBudgets.maxReadLines,
+						}
+					: {}),
 				...this.config.toolContextMetadata,
 				toolResultCache: this.toolResultCache,
 			},

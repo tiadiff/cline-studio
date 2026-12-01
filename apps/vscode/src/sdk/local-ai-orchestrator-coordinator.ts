@@ -12,7 +12,9 @@ import type {
 	TurnPhase,
 } from "@shared/ExtensionMessage"
 import type { Mode } from "@shared/storage/types"
+import { HostProvider } from "@/hosts/host-provider"
 import { Logger } from "@/shared/services/Logger"
+import { formatErrorDiagnostics } from "./sdk-diff-edit-coordinator"
 
 const execFileAsync = promisify(execFile)
 
@@ -1404,6 +1406,20 @@ export class LocalAiOrchestratorCoordinator {
 				})
 				if (stdout.trim()) {
 					parts.push(`Git Status:\n${stdout.trim().slice(0, 500)}`)
+				}
+			} catch {}
+			try {
+				if (HostProvider.isInitialized()) {
+					const diagResp = await Promise.race([
+						HostProvider.workspace.getDiagnostics({}),
+						new Promise<undefined>((resolve) => setTimeout(() => resolve(undefined), 500)),
+					])
+					if (diagResp?.fileDiagnostics?.length) {
+						const errors = formatErrorDiagnostics(diagResp.fileDiagnostics, cwd)
+						if (errors) {
+							parts.push(`Active IDE Errors:\n${errors.slice(0, 500)}`)
+						}
+					}
 				}
 			} catch {}
 			return parts.join("\n")

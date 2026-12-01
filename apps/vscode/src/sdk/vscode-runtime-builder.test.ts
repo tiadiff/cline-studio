@@ -73,4 +73,26 @@ describe("McpHubToolProvider", () => {
 
 		expect(readResource.firstCall.args).toEqual(["weather", "ui://weather/view.html", controller.signal])
 	})
+
+	it("filters MCP tools using enabledTools and disabledTools from server config", async () => {
+		const getServers = sinon.stub().returns([
+			{
+				name: "graphify",
+				config: JSON.stringify({
+					enabledTools: ["query_graph", "graphify_node", "graphify_impact"],
+					disabledTools: ["graphify_impact"],
+				}),
+				tools: [
+					{ name: "query_graph", inputSchema: { type: "object" } },
+					{ name: "graphify_node", inputSchema: { type: "object" } },
+					{ name: "graphify_impact", inputSchema: { type: "object" } },
+					{ name: "save_wiki_page", inputSchema: { type: "object" } },
+				],
+			},
+		])
+		const provider = new McpHubToolProvider({ getServers } as never)
+
+		const tools = await provider.listTools("graphify")
+		expect(tools.map((t) => t.name)).toEqual(["query_graph", "graphify_node"])
+	})
 })

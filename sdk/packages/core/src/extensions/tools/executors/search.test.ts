@@ -125,4 +125,50 @@ describe("createSearchExecutor", () => {
 			await fs.rm(dir, { recursive: true, force: true });
 		}
 	});
+
+	it("returns multiple matches per file and supports path and glob scoping", async () => {
+		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "agents-search-scope-"));
+		await fs.mkdir(path.join(dir, "sub"), { recursive: true });
+		await fs.writeFile(
+			path.join(dir, "sub", "target.ts"),
+			"const alpha = 1;\nconst other = 2;\nconst alpha = 3;\nconst alpha = 4;\n",
+			"utf-8",
+		);
+		await fs.writeFile(
+			path.join(dir, "sub", "ignored.py"),
+			"alpha = 99\n",
+			"utf-8",
+		);
+		await fs.writeFile(
+			path.join(dir, "root.ts"),
+			"const alpha = 0;\n",
+			"utf-8",
+		);
+
+		try {
+			const search = createSearchExecutor({ contextLines: 0 });
+			const scoped = await search("alpha", dir, ctx, {
+				path: "sub",
+				glob: "*.ts",
+			});
+
+			expect(scoped).toContain("Found 3 results for pattern: alpha");
+			expect(scoped).toContain("target.ts:1:");
+			expect(scoped).toContain("target.ts:3:");
+			expect(scoped).toContain("target.ts:4:");
+			expect(scoped).not.toContain("ignored.py");
+			expect(scoped).not.toContain("root.ts");
+
+			// Also verify fallback path (lookahead unsupported by ripgrep) honors path + glob.
+			const fallbackScoped = await search("(?=alpha)alpha", dir, ctx, {
+				path: "sub",
+				glob: "*.ts",
+			});
+			expect(fallbackScoped).toContain("Found 3 results for pattern");
+			expect(fallbackScoped).not.toContain("ignored.py");
+			expect(fallbackScoped).not.toContain("root.ts");
+		} finally {
+			await fs.rm(dir, { recursive: true, force: true });
+		}
+	});
 });

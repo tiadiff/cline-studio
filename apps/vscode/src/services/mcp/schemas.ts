@@ -16,6 +16,10 @@ export const McpTimeoutSecondsSchema = z.number().finite().min(MIN_MCP_TIMEOUT_S
 
 export const BaseConfigSchema = z.object({
 	autoApprove: AutoApproveSchema.optional(),
+	/** Optional allowlist of MCP tool names exposed to the model (saves context tokens on large servers). */
+	enabledTools: z.array(z.string()).optional(),
+	/** Optional denylist of MCP tool names hidden from the model. */
+	disabledTools: z.array(z.string()).optional(),
 	disabled: z.boolean().optional(),
 	timeout: ReadTimeoutSchema,
 	// Marker for servers that were added by remote config sync.
@@ -72,6 +76,8 @@ const nestedTransportConfigSchema = z
 		]),
 		disabled: z.boolean().optional(),
 		autoApprove: AutoApproveSchema.optional(),
+		enabledTools: z.array(z.string()).optional(),
+		disabledTools: z.array(z.string()).optional(),
 		timeout: ReadTimeoutSchema,
 		remoteConfigured: z.boolean().optional(),
 		oauth: z.unknown().optional(),
@@ -168,3 +174,38 @@ export const ServerConfigSchema = createServerTypeSchema()
 export const McpSettingsSchema = z.object({
 	mcpServers: z.record(z.string(), ServerConfigSchema),
 })
+
+/**
+ * Filter an MCP server's discovered tools according to optional `enabledTools` (allowlist)
+ * and `disabledTools` (denylist) arrays in its serialized server config JSON.
+ */
+export function filterMcpToolsByConfig<T extends { name: string }>(tools: readonly T[], configJson?: string): T[] {
+	if (!configJson || tools.length === 0) {
+		return [...tools]
+	}
+	try {
+		const parsed = JSON.parse(configJson) as { enabledTools?: unknown; disabledTools?: unknown }
+		const enabledList = Array.isArray(parsed?.enabledTools)
+			? parsed.enabledTools.filter((v): v is string => typeof v === "string" && v.trim().length > 0)
+			: undefined
+		const disabledList = Array.isArray(parsed?.disabledTools)
+			? parsed.disabledTools.filter((v): v is string => typeof v === "string" && v.trim().length > 0)
+			: undefined
+		const enabledSet = enabledList && enabledList.length > 0 ? new Set(enabledList) : undefined
+		const disabledSet = disabledList && disabledList.length > 0 ? new Set(disabledList) : undefined
+		if (!enabledSet && !disabledSet) {
+			return [...tools]
+		}
+		return tools.filter((tool) => {
+			if (enabledSet && !enabledSet.has(tool.name)) {
+				return false
+			}
+			if (disabledSet && disabledSet.has(tool.name)) {
+				return false
+			}
+			return true
+		})
+	} catch {
+		return [...tools]
+	}
+}

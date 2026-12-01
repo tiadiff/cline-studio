@@ -675,4 +675,68 @@ describe("SdkDiffEditCoordinator", () => {
 		expect(previews).toHaveLength(0)
 		expect(showEditedFile).not.toHaveBeenCalled()
 	})
+
+	it("appends only newly introduced ERROR diagnostics after editor saves", async () => {
+		backgroundEdit = true
+		const filePath = path.join(tempDir, "src", "broken.ts")
+		const preExisting = {
+			filePath,
+			diagnostics: [
+				{
+					message: "Pre-existing error",
+					severity: 0, // DIAGNOSTIC_ERROR
+					source: "ts",
+					range: { start: { line: 1, character: 0 }, end: { line: 1, character: 5 } },
+				},
+			],
+		}
+		const postSave = {
+			filePath,
+			diagnostics: [
+				...preExisting.diagnostics,
+				{
+					message: "Type 'string' is not assignable to type 'number'",
+					severity: 0, // DIAGNOSTIC_ERROR
+					source: "ts",
+					range: { start: { line: 9, character: 2 }, end: { line: 9, character: 10 } },
+				},
+				{
+					message: "Unused variable warning should be ignored",
+					severity: 1, // DIAGNOSTIC_WARNING
+					source: "ts",
+					range: { start: { line: 3, character: 0 }, end: { line: 3, character: 4 } },
+				},
+			],
+		}
+		const getDiagnostics = vi.fn().mockResolvedValueOnce([preExisting]).mockResolvedValueOnce([postSave])
+		coordinator = makeCoordinator({ getDiagnostics, diagnosticsSettleMs: 0 })
+
+		const result = await coordinator.executeEditorTool(
+			{ path: "src/broken.ts", old_text: "a", new_text: "b" },
+			tempDir,
+			makeContext("tc-diag"),
+		)
+
+		expect(getDiagnostics).toHaveBeenCalledTimes(2)
+		expect(result).toContain("fallback editor result")
+		expect(result).toContain("New problems detected after saving the file:")
+		expect(result).toContain("src/broken.ts")
+		expect(result).toContain("- [ts Error] Line 10: Type 'string' is not assignable to type 'number'")
+		expect(result).not.toContain("Pre-existing error")
+		expect(result).not.toContain("Unused variable warning")
+	})
+
+	it("returns edit result unchanged when diagnostics fetch fails", async () => {
+		backgroundEdit = true
+		const getDiagnostics = vi.fn().mockRejectedValue(new Error("LSP busy"))
+		coordinator = makeCoordinator({ getDiagnostics, diagnosticsSettleMs: 0 })
+
+		const result = await coordinator.executeEditorTool(
+			{ path: "a.ts", old_text: "a", new_text: "b" },
+			tempDir,
+			makeContext("tc-diag-err"),
+		)
+
+		expect(result).toBe("fallback editor result")
+	})
 })

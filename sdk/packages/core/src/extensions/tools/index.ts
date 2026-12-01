@@ -127,6 +127,7 @@ export type {
 	EditorExecutor,
 	FileReadExecutor,
 	SearchExecutor,
+	SearchQueryOptions,
 	ShellExecutor,
 	SkillsExecutor,
 	SkillsExecutorSkillMetadata,

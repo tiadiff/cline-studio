@@ -370,11 +370,12 @@ export function createSearchTool(
 
 	return createTool<SearchCodebaseInput, ToolOperationResult[]>({
 		name: "search_codebase",
+		resultPolicy: "cache-oversized",
 		description:
 			"Perform regex pattern searches across the codebase. " +
-			"Supports multiple parallel searches. When several search patterns could be useful and do not depend on each other, run them together in one call, and call this tool in the same response as other independent tool calls. " +
+			"Supports multiple parallel queries plus optional `path` (subdirectory/file) and `glob` (e.g. '*.ts', '*.cs', '!*.test.ts') filters—prefer this over shell grep/Select-String. " +
 			"Use for finding code patterns, function definitions, class names, imports, etc. " +
-			`Output beyond ~${Math.round(MAX_SEARCH_OUTPUT_CHARS / 1000)}k characters per query is middle-truncated; narrow patterns beat broad ones.`,
+			`Output beyond ~${Math.round(MAX_SEARCH_OUTPUT_CHARS / 1000)}k characters per query is middle-truncated; narrow patterns, path, or glob beat broad searches.`,
 		inputSchema: zodToJsonSchema(SearchCodebaseInputSchema),
 		timeoutMs: timeoutMs * 2,
 		retryable: true,
@@ -389,12 +390,35 @@ export function createSearchTool(
 						? validate.queries
 						: [validate.queries]
 					: [validate];
+			const searchPath =
+				!Array.isArray(validate) &&
+				typeof validate === "object" &&
+				typeof validate.path === "string" &&
+				validate.path.trim().length > 0
+					? validate.path.trim()
+					: undefined;
+			const searchGlob =
+				!Array.isArray(validate) &&
+				typeof validate === "object" &&
+				typeof validate.glob === "string" &&
+				validate.glob.trim().length > 0
+					? validate.glob.trim()
+					: undefined;
+			const searchOptions =
+				searchPath || searchGlob
+					? {
+							...(searchPath ? { path: searchPath } : {}),
+							...(searchGlob ? { glob: searchGlob } : {}),
+						}
+					: undefined;
 
 			return Promise.all(
 				queries.map(async (query): Promise<ToolOperationResult> => {
 					try {
 						const results = await withTimeout(
-							executor(query, cwd, context),
+							searchOptions
+								? executor(query, cwd, context, searchOptions)
+								: executor(query, cwd, context),
 							timeoutMs,
 							`Search timed out after ${timeoutMs}ms`,
 						);
@@ -528,6 +552,7 @@ export function createShellTool(
 
 	const tool = createTool<unknown, ToolOperationResult[]>({
 		name: "run_commands",
+		resultPolicy: "cache-oversized",
 		description: describe(),
 		inputSchema: zodToJsonSchema(RunCommandsInputSchema),
 		timeoutMs: timeoutMs * 2,

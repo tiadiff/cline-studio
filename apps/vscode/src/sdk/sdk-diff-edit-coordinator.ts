@@ -12,7 +12,9 @@ import type { AgentToolContext } from "@cline/shared"
 import * as fs from "fs/promises"
 import * as path from "path"
 import { HostProvider } from "@/hosts/host-provider"
+import { getNewDiagnostics } from "@/integrations/diagnostics"
 import type { EditPreview } from "@/integrations/editor/EditPreview"
+import { DiagnosticSeverity, type FileDiagnostics } from "@/shared/proto/index.cline"
 import { Logger } from "@/shared/services/Logger"
 
 /**
@@ -28,6 +30,20 @@ const AUTO_APPROVE_PREVIEW_LINGER_MS = 1_500
  * ask or eat into the edit tool's own execution timeout — the edit proceeds without it.
  */
 const PREVIEW_OPEN_TIMEOUT_MS = 5_000
+
+/**
+ * Brief delay after a headless/manually-approved write so VS Code language servers
+ * (TypeScript, C#, Python, rust-analyzer, ...) can publish new diagnostics before
+ * we diff against the pre-edit snapshot. Skipped when the auto-approve preview linger
+ * already gave language servers enough time to settle.
+ */
+const POST_EDIT_DIAGNOSTICS_SETTLE_MS = 450
+
+/** Upper bound on a HostBridge `getDiagnostics` RPC so a busy host never stalls an edit. */
+const DIAGNOSTICS_FETCH_TIMEOUT_MS = 1_000
+
+/** Cap on formatted post-edit diagnostics appended to tool output (keeps 32K/48K context lean). */
+const MAX_POST_EDIT_DIAGNOSTICS_CHARS = 2_000
 
 export interface SdkDiffEditCoordinatorOptions {
 	/** Workspace root used to resolve relative tool paths. */
@@ -46,6 +62,10 @@ export interface SdkDiffEditCoordinatorOptions {
 	previewOpenTimeoutMs?: number
 	/** Injectable for tests. Defaults to opening the file via the host's showTextDocument. */
 	showEditedFile?: (absolutePath: string) => Promise<void>
+	/** Injectable for tests. Defaults to HostProvider.workspace.getDiagnostics when initialized. */
+	getDiagnostics?: () => Promise<FileDiagnostics[] | undefined>
+	/** Test seam: overrides post-edit settle wait before reading updated diagnostics. */
+	diagnosticsSettleMs?: number
 }
 
 interface DiffEditSession {
@@ -81,12 +101,14 @@ export class SdkDiffEditCoordinator {
 	private readonly fallbackApplyPatchExecutor: ApplyPatchExecutor
 	private readonly autoApprovePreviewLingerMs: number
 	private readonly previewOpenTimeoutMs: number
+	private readonly diagnosticsSettleMs: number
 
 	constructor(private readonly options: SdkDiffEditCoordinatorOptions) {
 		this.fallbackEditorExecutor = options.fallbackEditorExecutor ?? createEditorExecutor()
 		this.fallbackApplyPatchExecutor = options.fallbackApplyPatchExecutor ?? createApplyPatchExecutor()
 		this.autoApprovePreviewLingerMs = options.autoApprovePreviewLingerMs ?? AUTO_APPROVE_PREVIEW_LINGER_MS
 		this.previewOpenTimeoutMs = options.previewOpenTimeoutMs ?? PREVIEW_OPEN_TIMEOUT_MS
+		this.diagnosticsSettleMs = options.diagnosticsSettleMs ?? POST_EDIT_DIAGNOSTICS_SETTLE_MS
 	}
 
 	/**
@@ -128,16 +150,19 @@ export class SdkDiffEditCoordinator {
 					Logger.warn(`[SdkDiffEditCoordinator] Failed to show auto-approve preview: ${error}`)
 				}
 			}
+			const preDiagnostics = await this.captureDiagnosticsSnapshot()
 			const result = await this.fallbackEditorExecutor(input, cwd, context)
+			let waitedMs = 0
 			if (!hadPreApprovalPreview && this.sessions.get(toolCallId)?.preview) {
 				// Keep the auto-approve preview visible briefly after the write; an abort
 				// just cuts the linger short (the edit has already been applied).
 				await lingerDelay(this.autoApprovePreviewLingerMs, context.signal)
+				waitedMs = this.autoApprovePreviewLingerMs
 			}
 			if (!context.signal?.aborted) {
 				await this.showEditedFile(this.livePreviewRevealPath(toolCallId))
 			}
-			return result
+			return await this.appendPostEditDiagnostics(result, cwd, preDiagnostics, waitedMs, context.signal)
 		} finally {
 			await this.discardPreview(toolCallId)
 		}
@@ -165,14 +190,17 @@ export class SdkDiffEditCoordinator {
 				}
 			}
 
+			const preDiagnostics = await this.captureDiagnosticsSnapshot()
 			const result = await this.fallbackApplyPatchExecutor(input, cwd, context)
+			let waitedMs = 0
 			if (!hadPreApprovalPreview && this.sessions.get(toolCallId)?.preview) {
 				await lingerDelay(this.autoApprovePreviewLingerMs, context.signal)
+				waitedMs = this.autoApprovePreviewLingerMs
 			}
 			if (!context.signal?.aborted) {
 				await this.showEditedFile(preApprovalRevealPath ?? this.livePreviewRevealPath(toolCallId))
 			}
-			return result
+			return await this.appendPostEditDiagnostics(result, cwd, preDiagnostics, waitedMs, context.signal)
 		} finally {
 			await this.discardPreview(toolCallId)
 		}
@@ -365,6 +393,77 @@ export class SdkDiffEditCoordinator {
 	private createPreview(): EditPreview {
 		return this.options.createEditPreview?.() ?? HostProvider.get().createEditPreview()
 	}
+
+	private async captureDiagnosticsSnapshot(): Promise<FileDiagnostics[] | undefined> {
+		try {
+			const fetchPromise = this.options.getDiagnostics
+				? this.options.getDiagnostics()
+				: HostProvider.isInitialized()
+					? HostProvider.workspace.getDiagnostics({}).then((response) => response.fileDiagnostics)
+					: undefined
+			if (!fetchPromise) {
+				return undefined
+			}
+			const result = await Promise.race([fetchPromise, delay(DIAGNOSTICS_FETCH_TIMEOUT_MS).then(() => undefined)])
+			return result
+		} catch (error) {
+			Logger.warn(`[SdkDiffEditCoordinator] Failed to read workspace diagnostics: ${error}`)
+			return undefined
+		}
+	}
+
+	private async appendPostEditDiagnostics(
+		result: string,
+		cwd: string,
+		preDiagnostics: FileDiagnostics[] | undefined,
+		alreadyWaitedMs: number,
+		signal?: AbortSignal,
+	): Promise<string> {
+		if (preDiagnostics === undefined || signal?.aborted) {
+			return result
+		}
+		const remainingSettleMs = Math.max(0, this.diagnosticsSettleMs - alreadyWaitedMs)
+		if (remainingSettleMs > 0) {
+			await lingerDelay(remainingSettleMs, signal)
+			if (signal?.aborted) {
+				return result
+			}
+		}
+		const postDiagnostics = await this.captureDiagnosticsSnapshot()
+		if (!postDiagnostics) {
+			return result
+		}
+		const newDiagnostics = getNewDiagnostics(preDiagnostics, postDiagnostics)
+		const formatted = formatErrorDiagnostics(newDiagnostics, cwd)
+		if (!formatted) {
+			return result
+		}
+		return `${result}\n\nNew problems detected after saving the file:\n${formatted}`
+	}
+}
+
+/** Formats only ERROR-level diagnostics relative to `cwd`, capped to stay lean for constrained contexts. */
+export function formatErrorDiagnostics(diagnostics: FileDiagnostics[], cwd: string): string {
+	const sections: string[] = []
+	for (const fileDiag of diagnostics) {
+		const errors = fileDiag.diagnostics.filter((d) => d.severity === DiagnosticSeverity.DIAGNOSTIC_ERROR)
+		if (errors.length === 0) {
+			continue
+		}
+		const relPath = cwd ? path.relative(cwd, fileDiag.filePath).replace(/\\/g, "/") : fileDiag.filePath
+		const lines = [relPath || fileDiag.filePath]
+		for (const diag of errors) {
+			const line = diag.range?.start ? `${diag.range.start.line + 1}` : ""
+			const source = diag.source ? `${diag.source} ` : ""
+			lines.push(`- [${source}Error] Line ${line}: ${diag.message}`)
+		}
+		sections.push(lines.join("\n"))
+	}
+	const combined = sections.join("\n\n").trim()
+	if (combined.length <= MAX_POST_EDIT_DIAGNOSTICS_CHARS) {
+		return combined
+	}
+	return `${combined.slice(0, MAX_POST_EDIT_DIAGNOSTICS_CHARS)}\n...[diagnostics truncated]`
 }
 
 /** Mirrors the SDK executor's detectLineEnding: "\r\n" if it appears anywhere, else "\n". */
