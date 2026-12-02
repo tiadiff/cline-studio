@@ -970,4 +970,83 @@ describe("LocalAiOrchestratorCoordinator", () => {
 			coordinator.dispose()
 		}
 	})
+
+	it("switches to Act Mode even for long (>400 chars) Plan responses or ask_followup_question when Plan Mode says 'I need to switch to **Act Mode** to create the file.'", async () => {
+		const emitted: ClineMessage[] = []
+		const longPlan = `${"Step-by-step analysis of the repository and requirements. ".repeat(12)}\n\nI need to switch to **Act Mode** to create the file.`
+		const messages: ClineMessage[] = [
+			{ ts: 1000, type: "say", say: "task", text: "Create config.ts", partial: false },
+			{ ts: 1001, type: "say", say: "text", text: longPlan, partial: false },
+		]
+
+		const triggerAct = vi.fn<() => Promise<boolean>>(async () => true)
+		const sendRevision = vi.fn(async () => {})
+
+		const originalFetch = globalThis.fetch
+		globalThis.fetch = vi.fn(async (url: string | URL | Request) => {
+			const urlStr = typeof url === "string" ? url : url.toString()
+			if (urlStr.endsWith("/v1/models")) {
+				return new Response(JSON.stringify({ data: [{ id: "qwen3.8" }] }), { status: 200 })
+			}
+			if (urlStr.endsWith("/_localai/status")) {
+				return new Response(JSON.stringify({ loaded_models: [] }), { status: 200 })
+			}
+			return new Response(
+				JSON.stringify({
+					choices: [
+						{
+							message: {
+								content: JSON.stringify({
+									valid: false,
+									requiresActExecution: false,
+									isAcceptableFallback: false,
+									score: 2,
+									reasoning: "File was not created yet.",
+									strengths: [],
+									missingPoints: ["Create config.ts"],
+									suggestedModifications: ["Create the file"],
+								}),
+							},
+						},
+					],
+				}),
+				{ status: 200 },
+			)
+		}) as unknown as typeof fetch
+
+		const coordinator = new LocalAiOrchestratorCoordinator({
+			initialEnabled: true,
+			getApiConfiguration: () => ({
+				planModeApiProvider: "openai",
+				planModeOpenAiModelId: "qwen3.6",
+				actModeApiProvider: "openai",
+				actModeOpenAiModelId: "gemma4",
+				openAiBaseUrl: "http://127.0.0.1:8080/v1",
+				openAiApiKey: "local",
+			}),
+			getCurrentMode: () => "plan",
+			setModeToPlan: async () => {},
+			getClineMessages: () => messages,
+			getSessionId: () => "test-session",
+			isSessionRunning: () => false,
+			emitMessage: (msg) => emitted.push(msg),
+			postStateToWebview: async () => {},
+			triggerActMode: triggerAct,
+			sendPlanRevisionPrompt: sendRevision,
+		})
+
+		try {
+			await coordinator.handlePlanTurnCompleted()
+			expect(triggerAct).toHaveBeenCalledTimes(1)
+			expect(sendRevision).not.toHaveBeenCalled()
+
+			const answer = await coordinator.decideAnswerForQuestion("I need to switch to Act Mode (⌘⇧A) to create the file.", [])
+			expect(answer).toContain("Switching to Act Mode")
+			await new Promise((r) => setTimeout(r, 20))
+			expect(triggerAct).toHaveBeenCalledTimes(2)
+		} finally {
+			globalThis.fetch = originalFetch
+			coordinator.dispose()
+		}
+	})
 })

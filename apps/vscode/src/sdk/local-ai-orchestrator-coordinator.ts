@@ -331,12 +331,18 @@ const USER_BLOCKING_ASKS: ReadonlySet<ClineAsk> = new Set<ClineAsk>([
 ])
 
 function doesPlanExplicitlyRequestActSwitch(planText: string): boolean {
+	const normalized = planText
+		.replace(/[*_`"'“”‘’]/g, "")
+		.replace(/\s+/g, " ")
+		.trim()
 	return (
-		/\bswitch(?:ing)?\s+to\s+act(?:\s+mode)?\b/i.test(planText) ||
-		/\btoggle\s+(?:to\s+)?act(?:\s+mode)?\b/i.test(planText) ||
-		/\b(?:move|proceed|transition|hand\s*off)\s+(?:to|in)\s+act(?:\s+mode)?\b/i.test(planText) ||
-		/\bready\s+(?:for|to\s+(?:enter|start|use))\s+act(?:\s+mode)?\b/i.test(planText) ||
-		/\bact\s+mode\s*\([^)]*A\)/i.test(planText)
+		/\bswitch(?:ing)?\s+to\s*act(?:\s+mode)?\b/i.test(normalized) ||
+		/\btoggle\s+(?:to\s+)?act(?:\s+mode)?\b/i.test(normalized) ||
+		/\b(?:move|proceed|transition|hand\s*off)\s+(?:to|in)\s+act(?:\s+mode)?\b/i.test(normalized) ||
+		/\bready\s+(?:for|to\s+(?:enter|start|use))\s+act(?:\s+mode)?\b/i.test(normalized) ||
+		/\bneed\s+to\s+(?:enter|use)\s+act(?:\s+mode)?\b/i.test(normalized) ||
+		/\bto\s+act\s+mode\b/i.test(normalized) ||
+		/\bact\s+mode\s*\([^)]*A\)/i.test(normalized)
 	)
 }
 
@@ -1793,13 +1799,7 @@ export class LocalAiOrchestratorCoordinator {
 			return
 		}
 		if ((this.status !== "idle" && !this.isEvaluatingPlan && !this.isEvaluatingAct) || this.options.isSessionRunning()) {
-			if (this.deferredTurnEvalAttempts < 4 && !this.deferredTurnEvalTimer) {
-				this.deferredTurnEvalAttempts += 1
-				this.deferredTurnEvalTimer = setTimeout(() => {
-					this.deferredTurnEvalTimer = undefined
-					void this.handleTurnCompleted()
-				}, 250)
-			}
+			this.scheduleDeferredTurnEvaluation()
 			return
 		}
 		this.clearDeferredTurnEvalTimer()
@@ -1808,6 +1808,35 @@ export class LocalAiOrchestratorCoordinator {
 			await this.handlePlanTurnCompleted()
 		} else if (mode === "act") {
 			await this.handleActTurnCompleted()
+		}
+	}
+
+	private scheduleDeferredTurnEvaluation(): void {
+		if (!this.enabled || this.deferredTurnEvalAttempts >= 60 || this.deferredTurnEvalTimer) {
+			return
+		}
+		this.deferredTurnEvalAttempts += 1
+		this.deferredTurnEvalTimer = setTimeout(() => {
+			this.deferredTurnEvalTimer = undefined
+			void this.handleTurnCompleted()
+		}, 500)
+	}
+
+	private async triggerActModeFromHandoff(): Promise<void> {
+		if (!this.enabled || this.options.getCurrentMode() !== "plan") {
+			return
+		}
+		const delays = [300, 800]
+		let switched = await this.options.triggerActMode()
+		for (const delay of delays) {
+			if (switched !== false || !this.enabled || this.options.getCurrentMode() !== "plan") {
+				break
+			}
+			await new Promise((resolve) => setTimeout(resolve, delay))
+			if (!this.enabled || this.options.getCurrentMode() !== "plan") {
+				return
+			}
+			switched = await this.options.triggerActMode()
 		}
 	}
 
@@ -1820,6 +1849,25 @@ export class LocalAiOrchestratorCoordinator {
 		if (!this.enabled) {
 			return undefined
 		}
+		const isPlanMode = this.options.getCurrentMode() === "plan"
+		const combinedQuestionText = [question, ...options].join("\n")
+		if (
+			isPlanMode &&
+			doesPlanExplicitlyRequestActSwitch(combinedQuestionText) &&
+			!findDestructiveOperationInText(combinedQuestionText)
+		) {
+			const cardTs = this.allocateCardTs()
+			this.emitInfoMessage(
+				cardTs,
+				`## 🛡️ AI Supervisor — Act Mode Handoff\n\n**⚡ Orchestrator Action:** Plan Mode asked to switch to **Act Mode**. Automatically triggering **Act Mode**...`,
+				"plan",
+			)
+			setTimeout(() => {
+				void this.triggerActModeFromHandoff()
+			}, 0)
+			return "Switching to Act Mode now. Stop calling tools in Plan Mode and wait for Act Mode."
+		}
+
 		const fallback =
 			options[0] ?? "Proceed autonomously with the best option based on the context; do not ask further questions."
 
@@ -1833,7 +1881,6 @@ export class LocalAiOrchestratorCoordinator {
 		const evalGen = this.evaluationGeneration
 		const opStartMs = Date.now()
 		const cardTs = this.allocateCardTs()
-		const isPlanMode = this.options.getCurrentMode() === "plan"
 		const cardPhase: PersistedOrchestratorCard["phase"] = isPlanMode ? "plan" : "act"
 		const phaseLabel: "Plan" | "Act" = isPlanMode ? "Plan" : "Act"
 		this.startedAt = opStartMs
@@ -1940,7 +1987,13 @@ export class LocalAiOrchestratorCoordinator {
 	}
 
 	private isWaitingOnBlockingUserAsk(tailMessage?: ClineMessage): boolean {
-		return Boolean(tailMessage?.type === "ask" && tailMessage.ask && USER_BLOCKING_ASKS.has(tailMessage.ask))
+		if (!(tailMessage?.type === "ask" && tailMessage.ask && USER_BLOCKING_ASKS.has(tailMessage.ask))) {
+			return false
+		}
+		if (tailMessage.ask === "followup" && doesPlanExplicitlyRequestActSwitch(tailMessage.text ?? "")) {
+			return false
+		}
+		return true
 	}
 
 	private isTurnBlockedOrErrored(messages: ClineMessage[]): boolean {
@@ -2418,7 +2471,15 @@ export class LocalAiOrchestratorCoordinator {
 		}
 
 		const messages = this.options.getClineMessages()
-		if (messages.length === 0 || this.isTurnBlockedOrErrored(messages)) {
+		if (messages.length === 0) {
+			return
+		}
+		const tail = this.getLastNonInfoMessage(messages)
+		if (tail?.partial) {
+			this.scheduleDeferredTurnEvaluation()
+			return
+		}
+		if (this.isTurnBlockedOrErrored(messages)) {
 			return
 		}
 
@@ -2522,15 +2583,10 @@ export class LocalAiOrchestratorCoordinator {
 			const strengthsBullets = decision.strengths.length > 0 ? decision.strengths.map((s) => `- ✅ ${s}`).join("\n") : ""
 			const explicitlyRequestsActSwitch = doesPlanExplicitlyRequestActSwitch(planText)
 			const hasDestructiveOp = Boolean(findDestructiveOperationInText(planText))
-			const isExplicitSafeHandoff =
-				explicitlyRequestsActSwitch &&
-				!hasDestructiveOp &&
-				!decision.valid &&
-				decision.score > 3 &&
-				(planText.length < 400 || this.planRevisionCount >= this.maxPlanRevisions)
+			const isExplicitSafeHandoff = explicitlyRequestsActSwitch && !hasDestructiveOp && !decision.valid
 			if (isExplicitSafeHandoff) {
 				pushLog(
-					`Plan explicitly requested Act Mode handoff without destructive operations — approving switch to Act Mode.`,
+					`Plan explicitly requested Act Mode handoff without destructive operations — overriding revision and switching to Act Mode.`,
 				)
 			}
 			const effectiveValid = decision.valid || isExplicitSafeHandoff
@@ -2813,15 +2869,43 @@ export class LocalAiOrchestratorCoordinator {
 			}
 			const errMsg = error instanceof Error ? error.message : String(error)
 			Logger.error("[LocalAiOrchestrator] Plan evaluation failed:", error)
-			this.emitInfoMessage(
-				statusTs,
-				[
-					`## 🛡️ Supervisor Evaluation`,
-					`> ⚠️ **Error during Plan verification:** \`${errMsg}\``,
-					`**Operation Log:**\n${traceLogs.map((l) => `- ${l}`).join("\n")}`,
-				].join("\n\n"),
-				"plan",
-			)
+			if (doesPlanExplicitlyRequestActSwitch(planText) && !findDestructiveOperationInText(planText)) {
+				pushLog(
+					`Supervisor evaluation failed (\`${errMsg}\`), but Plan explicitly requested Act Mode handoff without destructive operations — switching to Act Mode.`,
+				)
+				const buildFallbackApprovedCard = (actActionText: string) =>
+					[
+						`## 🛡️ Supervisor Evaluation`,
+						`> ⚠️ Supervisor verification errored (\`${errMsg}\`), but Plan Mode requested a safe switch to **Act Mode**.`,
+						`**⚡ Orchestrator Action:** ${actActionText}`,
+						`**Operation Log:**\n${traceLogs.map((l) => `- ${l}`).join("\n")}`,
+					].join("\n\n")
+				this.emitInfoMessage(
+					statusTs,
+					buildFallbackApprovedCard(`Automatically switching to **Act Mode** (\`${actModelId ?? "default"}\`)...`),
+					"plan",
+				)
+				pendingAction = {
+					type: "trigger_act",
+					actModelId,
+					statusTs,
+					buildApprovedCard: buildFallbackApprovedCard,
+					pushLog,
+					notificationTitle: `AI Supervisor: Switching to Act Mode`,
+					notificationBody: `Plan Mode requested Act Mode handoff → Started Act Mode (${actModelId ?? "default"})`,
+					updateCardAfterSwitch: true,
+				}
+			} else {
+				this.emitInfoMessage(
+					statusTs,
+					[
+						`## 🛡️ Supervisor Evaluation`,
+						`> ⚠️ **Error during Plan verification:** \`${errMsg}\``,
+						`**Operation Log:**\n${traceLogs.map((l) => `- ${l}`).join("\n")}`,
+					].join("\n\n"),
+					"plan",
+				)
+			}
 		} finally {
 			if (this.evaluationGeneration === evalGen) {
 				this.isEvaluatingPlan = false
@@ -2843,9 +2927,12 @@ export class LocalAiOrchestratorCoordinator {
 				if (!this.isEvaluationCurrent(evalGen)) {
 					return
 				}
-				if (switched === false) {
-					pendingAction.pushLog(`Initial **Act Mode** switch returned \`false\`; retrying after \`300ms\`...`)
-					await new Promise((resolve) => setTimeout(resolve, 300))
+				for (const retryDelay of [300, 800]) {
+					if (switched !== false) {
+						break
+					}
+					pendingAction.pushLog(`Act Mode switch returned \`false\`; retrying after \`${retryDelay}ms\`...`)
+					await new Promise((resolve) => setTimeout(resolve, retryDelay))
 					if (!this.isEvaluationCurrent(evalGen)) {
 						return
 					}
@@ -2853,9 +2940,9 @@ export class LocalAiOrchestratorCoordinator {
 					if (!this.isEvaluationCurrent(evalGen)) {
 						return
 					}
-					if (switched === false) {
-						throw new Error("rebuildSessionForMode('act') returned false after retry")
-					}
+				}
+				if (switched === false) {
+					throw new Error("rebuildSessionForMode('act') returned false after retries")
 				}
 				const actSwitchMs = Date.now() - actSwitchStart
 				if (pendingAction.updateCardAfterSwitch) {
@@ -2922,7 +3009,8 @@ export class LocalAiOrchestratorCoordinator {
 			'1. "valid": true if coherent and executable (even if imperfect); false ONLY if off-track, missing essential requirements, or destructive.',
 			'2. "isAcceptableFallback": true ONLY if safe and executable with minor gaps (score >= 6); false if unsafe, off-track, or missing critical items.',
 			'3. "requiresActExecution": false ONLY for purely informational questions already fully answered in Plan Mode with no edits/builds/tests/commands needed; otherwise true.',
-			"4. Output ONLY valid JSON:",
+			'4. If Plan Mode explicitly states it needs to switch/toggle to Act Mode to create/modify files or run commands (and has no destructive operations), mark "valid": true and "requiresActExecution": true.',
+			"5. Output ONLY valid JSON:",
 			"{",
 			'  "valid": true,',
 			'  "requiresActExecution": true,',
