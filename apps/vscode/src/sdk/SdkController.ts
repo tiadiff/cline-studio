@@ -64,11 +64,14 @@ import { ClineAccountService } from "./account-service"
 import { AuthService, LogoutReason } from "./auth-service"
 import { BUILTIN_SLASH_COMMANDS } from "./builtin-slash-commands"
 import { buildStartSessionInput, createHistoryItemFromSession } from "./cline-session-factory"
+import { LocalAiOrchestratorCoordinator, type OrchestratorStateSnapshot } from "./local-ai-orchestrator-coordinator"
+import { LocalAiRecoveryCoordinator } from "./local-ai-recovery-coordinator"
 import { MessageTranslatorState, reshapeErrorForWebview } from "./message-translator"
 import { createProviderCatalog } from "./model-catalog/catalog"
 import type { Disposable, ProviderCatalog, ProviderConfigChange, ProviderConfigStore } from "./model-catalog/contracts"
 import { parseProviderId } from "./model-catalog/provider-id"
 import { createProviderConfigStore } from "./model-catalog/store"
+import { PromptTranslatorService } from "./prompt-translator"
 import {
 	PROVIDER_FAILURE_ERROR_TYPE,
 	PROVIDER_FAILURE_PHASE,
@@ -83,6 +86,7 @@ import {
 } from "./sdk-checkpoints"
 import { type CloudTaskInput, SdkCloudSessionCoordinator } from "./sdk-cloud-session-coordinator"
 import { SdkCloudTaskTarget } from "./sdk-cloud-task-target"
+import type { OverflowCompactionContext } from "./sdk-compaction"
 import { SdkCompactionCoordinator } from "./sdk-compaction-coordinator"
 import { SdkDiffEditCoordinator } from "./sdk-diff-edit-coordinator"
 import { SdkFollowupCoordinator } from "./sdk-followup-coordinator"
@@ -95,10 +99,6 @@ import { SdkProviderChangeCoordinator } from "./sdk-provider-change-coordinator"
 import { SdkSessionConfigBuilder } from "./sdk-session-config-builder"
 import { SdkSessionConfigChangeCoordinator } from "./sdk-session-config-change-coordinator"
 import { SdkSessionEventCoordinator } from "./sdk-session-event-coordinator"
-import { LocalAiRecoveryCoordinator } from "./local-ai-recovery-coordinator"
-import { LocalAiOrchestratorCoordinator, type OrchestratorStateSnapshot } from "./local-ai-orchestrator-coordinator"
-import type { OverflowCompactionContext } from "./sdk-compaction"
-import { PromptTranslatorService } from "./prompt-translator"
 import { SdkSessionHistoryLoader } from "./sdk-session-history-loader"
 import { SdkSessionLifecycle } from "./sdk-session-lifecycle"
 import { SdkSessionRebuildScheduler } from "./sdk-session-rebuild-scheduler"
@@ -433,7 +433,7 @@ export class Controller {
 			onMistakeLimitReached: (context) => {
 				const reason = context.details ? `${context.reason}: ${context.details}` : context.reason
 				void this.localAiRecovery.handleTurnError(
-					`compact context and resume task. Previous attempt stopped due to repeated errors (${reason}). Change your approach, do not repeat identical commands, and proceed with the next step.`
+					`compact context and resume task. Previous attempt stopped due to repeated errors (${reason}). Change your approach, do not repeat identical commands, and proceed with the next step.`,
 				)
 			},
 		})
@@ -844,7 +844,7 @@ export class Controller {
 			},
 			postStateToWebview: () => this.postStateToWebview(),
 			triggerActMode: async () => {
-				await this.mode.rebuildSessionForMode("act", { autoContinue: true })
+				return this.mode.rebuildSessionForMode("act", { autoContinue: true })
 			},
 			sendPlanRevisionPrompt: async (prompt) => {
 				if (this.task) {
@@ -950,11 +950,21 @@ export class Controller {
 		}
 	}
 
-			handleApiConfigurationChanged(previous: ApiConfiguration, next: ApiConfiguration): void {
-		const prevPlan = previous.planModeOpenAiModelId || previous.planModeOllamaModelId || previous.planModeLmStudioModelId || previous.planModeApiModelId
-		const nextPlan = next.planModeOpenAiModelId || next.planModeOllamaModelId || next.planModeLmStudioModelId || next.planModeApiModelId
-		const prevAct = previous.actModeOpenAiModelId || previous.actModeOllamaModelId || previous.actModeLmStudioModelId || previous.actModeApiModelId
-		const nextAct = next.actModeOpenAiModelId || next.actModeOllamaModelId || next.actModeLmStudioModelId || next.actModeApiModelId
+	handleApiConfigurationChanged(previous: ApiConfiguration, next: ApiConfiguration): void {
+		const prevPlan =
+			previous.planModeOpenAiModelId ||
+			previous.planModeOllamaModelId ||
+			previous.planModeLmStudioModelId ||
+			previous.planModeApiModelId
+		const nextPlan =
+			next.planModeOpenAiModelId || next.planModeOllamaModelId || next.planModeLmStudioModelId || next.planModeApiModelId
+		const prevAct =
+			previous.actModeOpenAiModelId ||
+			previous.actModeOllamaModelId ||
+			previous.actModeLmStudioModelId ||
+			previous.actModeApiModelId
+		const nextAct =
+			next.actModeOpenAiModelId || next.actModeOllamaModelId || next.actModeLmStudioModelId || next.actModeApiModelId
 		if (prevPlan !== nextPlan || prevAct !== nextAct) {
 			const mode = this.getDisplayedTaskMode()
 			const activeModel = mode === "plan" ? nextPlan : nextAct

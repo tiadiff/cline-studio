@@ -894,4 +894,80 @@ describe("LocalAiOrchestratorCoordinator", () => {
 			coordinator.dispose()
 		}
 	})
+
+	it("switches to Act Mode on explicit handoff phrases like 'I need to switch to Act Mode (⌘⇧A).' and retries if triggerActMode returns false once", async () => {
+		const emitted: ClineMessage[] = []
+		const messages: ClineMessage[] = [
+			{ ts: 1000, type: "say", say: "task", text: "Fix the bug in foo.ts" },
+			{ ts: 1001, type: "say", say: "text", text: "I need to switch to Act Mode (⌘⇧A).", partial: false },
+		]
+
+		let calls = 0
+		const triggerActModeRetry = vi.fn<() => Promise<boolean>>(async () => {
+			calls += 1
+			return calls >= 2
+		})
+
+		const originalFetch = globalThis.fetch
+		globalThis.fetch = vi.fn(async (url: string | URL | Request) => {
+			const urlStr = typeof url === "string" ? url : url.toString()
+			if (urlStr.endsWith("/v1/models")) {
+				return new Response(JSON.stringify({ data: [{ id: "qwen3.8" }] }), { status: 200 })
+			}
+			if (urlStr.endsWith("/_localai/status")) {
+				return new Response(JSON.stringify({ loaded_models: [] }), { status: 200 })
+			}
+			return new Response(
+				JSON.stringify({
+					choices: [
+						{
+							message: {
+								content: JSON.stringify({
+									valid: false,
+									requiresActExecution: false,
+									isAcceptableFallback: false,
+									score: 5,
+									reasoning: "Response is only a mode-switch handoff.",
+									strengths: [],
+									missingPoints: ["Repeat the full plan"],
+									suggestedModifications: [],
+								}),
+							},
+						},
+					],
+				}),
+				{ status: 200 },
+			)
+		}) as unknown as typeof fetch
+
+		const coordinator = new LocalAiOrchestratorCoordinator({
+			initialEnabled: true,
+			getApiConfiguration: () => ({
+				planModeApiProvider: "openai",
+				planModeOpenAiModelId: "qwen3.6",
+				actModeApiProvider: "openai",
+				actModeOpenAiModelId: "gemma4",
+				openAiBaseUrl: "http://127.0.0.1:8080/v1",
+				openAiApiKey: "local",
+			}),
+			getCurrentMode: () => "plan",
+			setModeToPlan: async () => {},
+			getClineMessages: () => messages,
+			getSessionId: () => "test-session",
+			isSessionRunning: () => false,
+			emitMessage: (msg) => emitted.push(msg),
+			postStateToWebview: async () => {},
+			triggerActMode: triggerActModeRetry,
+			sendPlanRevisionPrompt: async () => {},
+		})
+
+		try {
+			await coordinator.handlePlanTurnCompleted()
+			expect(triggerActModeRetry).toHaveBeenCalledTimes(2)
+			expect(emitted.some((m) => m.text?.includes("Automatically triggered **Act Mode**"))).toBe(true)
+		} finally {
+			globalThis.fetch = originalFetch
+			coordinator.dispose()
+		}
+	})
 })

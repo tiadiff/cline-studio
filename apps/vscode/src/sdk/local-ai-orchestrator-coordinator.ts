@@ -95,7 +95,7 @@ export interface LocalAiOrchestratorOptions {
 	getWorkspaceRoot?: () => Promise<string>
 	emitMessage: (message: ClineMessage) => void
 	postStateToWebview: () => Promise<void>
-	triggerActMode: () => Promise<void>
+	triggerActMode: () => Promise<boolean | void>
 	sendPlanRevisionPrompt: (prompt: string) => Promise<void>
 	/**
 	 * Opens a brand-new task/conversation in Plan Mode (keeping Orchestrator enabled)
@@ -329,6 +329,16 @@ const USER_BLOCKING_ASKS: ReadonlySet<ClineAsk> = new Set<ClineAsk>([
 	"api_req_failed",
 	"mistake_limit_reached",
 ])
+
+function doesPlanExplicitlyRequestActSwitch(planText: string): boolean {
+	return (
+		/\bswitch(?:ing)?\s+to\s+act(?:\s+mode)?\b/i.test(planText) ||
+		/\btoggle\s+(?:to\s+)?act(?:\s+mode)?\b/i.test(planText) ||
+		/\b(?:move|proceed|transition|hand\s*off)\s+(?:to|in)\s+act(?:\s+mode)?\b/i.test(planText) ||
+		/\bready\s+(?:for|to\s+(?:enter|start|use))\s+act(?:\s+mode)?\b/i.test(planText) ||
+		/\bact\s+mode\s*\([^)]*A\)/i.test(planText)
+	)
+}
 
 function createAbortError(message = "Aborted"): Error {
 	const err = new Error(message)
@@ -920,6 +930,8 @@ export class LocalAiOrchestratorCoordinator {
 	private autoRetryTimestamps: number[] = []
 	private retryInFlight = false
 	private retryExhaustedLogged = false
+	private deferredTurnEvalTimer?: ReturnType<typeof setTimeout>
+	private deferredTurnEvalAttempts = 0
 
 	constructor(private readonly options: LocalAiOrchestratorOptions) {
 		this.enabled = options.initialEnabled ?? false
@@ -949,6 +961,7 @@ export class LocalAiOrchestratorCoordinator {
 			this.startRetryWatchdog()
 		}
 		if (!enabled) {
+			this.clearDeferredTurnEvalTimer()
 			this.stopRetryWatchdog()
 			this.resetRetryWatchdogState()
 			this.cancelPendingAutonomousHandoff(true)
@@ -962,10 +975,19 @@ export class LocalAiOrchestratorCoordinator {
 	}
 
 	dispose(): void {
+		this.clearDeferredTurnEvalTimer()
 		this.stopRetryWatchdog()
 		this.resetRetryWatchdogState()
 		this.cancelPendingAutonomousHandoff(true)
 		this.abortActiveEvaluation()
+	}
+
+	private clearDeferredTurnEvalTimer(): void {
+		if (this.deferredTurnEvalTimer) {
+			clearTimeout(this.deferredTurnEvalTimer)
+			this.deferredTurnEvalTimer = undefined
+		}
+		this.deferredTurnEvalAttempts = 0
 	}
 
 	private isEvaluationCurrent(evalGen: number): boolean {
@@ -1770,6 +1792,17 @@ export class LocalAiOrchestratorCoordinator {
 		if (!this.enabled) {
 			return
 		}
+		if ((this.status !== "idle" && !this.isEvaluatingPlan && !this.isEvaluatingAct) || this.options.isSessionRunning()) {
+			if (this.deferredTurnEvalAttempts < 4 && !this.deferredTurnEvalTimer) {
+				this.deferredTurnEvalAttempts += 1
+				this.deferredTurnEvalTimer = setTimeout(() => {
+					this.deferredTurnEvalTimer = undefined
+					void this.handleTurnCompleted()
+				}, 250)
+			}
+			return
+		}
+		this.clearDeferredTurnEvalTimer()
 		const mode = this.options.getCurrentMode()
 		if (mode === "plan") {
 			await this.handlePlanTurnCompleted()
@@ -2487,12 +2520,25 @@ export class LocalAiOrchestratorCoordinator {
 				planDurationMs ? `**Plan Time:** \`${formatDuration(planDurationMs)}\`` : undefined,
 			)
 			const strengthsBullets = decision.strengths.length > 0 ? decision.strengths.map((s) => `- ✅ ${s}`).join("\n") : ""
-			const explicitlyRequestsActSwitch = /\bswitch to act mode\b/i.test(planText)
+			const explicitlyRequestsActSwitch = doesPlanExplicitlyRequestActSwitch(planText)
+			const hasDestructiveOp = Boolean(findDestructiveOperationInText(planText))
+			const isExplicitSafeHandoff =
+				explicitlyRequestsActSwitch &&
+				!hasDestructiveOp &&
+				!decision.valid &&
+				decision.score > 3 &&
+				(planText.length < 400 || this.planRevisionCount >= this.maxPlanRevisions)
+			if (isExplicitSafeHandoff) {
+				pushLog(
+					`Plan explicitly requested Act Mode handoff without destructive operations — approving switch to Act Mode.`,
+				)
+			}
+			const effectiveValid = decision.valid || isExplicitSafeHandoff
 			const shouldTriggerAct =
 				explicitlyRequestsActSwitch ||
 				(!this.isCurrentTaskInformational && (this.autonomousChainDepth > 0 || decision.requiresActExecution !== false))
 
-			if (decision.valid) {
+			if (effectiveValid) {
 				this.planRevisionCount = 0
 
 				if (!shouldTriggerAct) {
@@ -2793,9 +2839,23 @@ export class LocalAiOrchestratorCoordinator {
 		if (pendingAction.type === "trigger_act") {
 			const actSwitchStart = Date.now()
 			try {
-				await this.options.triggerActMode()
+				let switched = await this.options.triggerActMode()
 				if (!this.isEvaluationCurrent(evalGen)) {
 					return
+				}
+				if (switched === false) {
+					pendingAction.pushLog(`Initial **Act Mode** switch returned \`false\`; retrying after \`300ms\`...`)
+					await new Promise((resolve) => setTimeout(resolve, 300))
+					if (!this.isEvaluationCurrent(evalGen)) {
+						return
+					}
+					switched = await this.options.triggerActMode()
+					if (!this.isEvaluationCurrent(evalGen)) {
+						return
+					}
+					if (switched === false) {
+						throw new Error("rebuildSessionForMode('act') returned false after retry")
+					}
 				}
 				const actSwitchMs = Date.now() - actSwitchStart
 				if (pendingAction.updateCardAfterSwitch) {
