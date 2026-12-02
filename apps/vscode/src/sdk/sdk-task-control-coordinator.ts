@@ -18,7 +18,9 @@ export interface SdkTaskControlCoordinatorOptions {
 	onAskResponse: (text?: string, images?: string[], files?: string[]) => Promise<void>
 	resetMessageTranslator: () => void
 	postStateToWebview: () => Promise<void>
-	rebuilds: Pick<SdkSessionRebuildScheduler, "runTaskTransition">
+	rebuilds: Pick<SdkSessionRebuildScheduler, "runTaskTransition"> & {
+		runExclusive?: SdkSessionRebuildScheduler["runExclusive"]
+	}
 	/**
 	 * Drops the StateManager's task-scoped settings overlay (persisting pending
 	 * writes first). Task settings — e.g. autoApprovalSettings written by
@@ -104,19 +106,27 @@ export class SdkTaskControlCoordinator {
 			}
 		}
 
-		this.options.sessions.setRunning(false)
+		// Serialize state settlement and resume_task emission with queued rebuilds so a
+		// pending mcpTools rebuild cannot slip in between setRunning(false) and resume_task.
+		const runExclusive = this.options.rebuilds.runExclusive ?? (<T>(operation: () => Promise<T>) => operation())
+		await runExclusive(async () => {
+			if (this.options.sessions.getActiveSession()?.sessionId !== sessionId) {
+				return
+			}
+			this.options.sessions.setRunning(false)
 
-		const resumeMessage: ClineMessage = {
-			ts: Date.now(),
-			type: "ask",
-			ask: "resume_task",
-			text: "",
-			partial: false,
-		}
-		this.options.messages.appendAndEmit([resumeMessage], { type: "status", payload: { sessionId, status: "cancelled" } })
+			const resumeMessage: ClineMessage = {
+				ts: Date.now(),
+				type: "ask",
+				ask: "resume_task",
+				text: "",
+				partial: false,
+			}
+			this.options.messages.appendAndEmit([resumeMessage], { type: "status", payload: { sessionId, status: "cancelled" } })
 
-		await this.options.postStateToWebview()
-		Logger.log(`[SdkController] Task cancelled: ${sessionId}`)
+			await this.options.postStateToWebview()
+			Logger.log(`[SdkController] Task cancelled: ${sessionId}`)
+		})
 	}
 
 	/**

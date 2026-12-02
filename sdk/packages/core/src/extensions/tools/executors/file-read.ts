@@ -265,6 +265,11 @@ export function createFileReadExecutor(
 		const stat = await fs.stat(resolvedPath);
 
 		if (!stat.isFile()) {
+			if (stat.isDirectory()) {
+				throw new Error(
+					`Path is a directory, not a file: ${resolvedPath}. Use list_files to inspect directories.`,
+				);
+			}
 			throw new Error(`Path is not a file: ${resolvedPath}`);
 		}
 

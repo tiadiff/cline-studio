@@ -125,7 +125,7 @@ export class SdkSessionLifecycle {
 	}
 
 	/** Waits for `session`'s latest turn send to settle; false if it is still in flight after `timeoutMs`. */
-	async waitForTurnSend(session: ActiveSession, timeoutMs = 3000): Promise<boolean> {
+	async waitForTurnSend(session: ActiveSession, timeoutMs = 5000): Promise<boolean> {
 		const send = this.turnSends.get(session)
 		if (send && !(await this.waitForStop(send, timeoutMs))) {
 			Logger.warn(`[SdkController] Timed out after ${timeoutMs}ms waiting for the turn of ${session.sessionId} to settle`)

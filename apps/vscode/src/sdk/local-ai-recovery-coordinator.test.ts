@@ -1,4 +1,4 @@
-import { describe, expect, it, vi, beforeEach } from "vitest"
+import { beforeEach, describe, expect, it, vi } from "vitest"
 import { LocalAiRecoveryCoordinator } from "./local-ai-recovery-coordinator"
 
 describe("LocalAiRecoveryCoordinator", () => {
@@ -144,5 +144,25 @@ describe("LocalAiRecoveryCoordinator", () => {
 		const err3 = "request (55989 tokens) exceeds the available context size (49152 tokens), try increasing it"
 		expect(await coordinator.handleTurnError(undefined, err3)).toBe(false)
 		expect(sendRetry).toHaveBeenCalledTimes(2)
+	})
+
+	it("treats 'stopped due to repeated errors' customPrompt as loop-abort recovery and halts repeat attempts", async () => {
+		const compactOnly = vi.fn().mockResolvedValue(true)
+		const coordinator = new LocalAiRecoveryCoordinator({
+			compactTask: compactOnly,
+			sendAskResponse,
+			maxAttempts: 5,
+			windowMs: 180000,
+		})
+
+		const first = await coordinator.handleTurnError("Task stopped due to repeated errors")
+		expect(first).toBe(true)
+		expect(compactOnly).toHaveBeenCalledTimes(1)
+		expect(sendAskResponse).toHaveBeenCalledWith("Task stopped due to repeated errors")
+
+		// Second repeated-errors trigger within window hits maxLoopRecoveryAttempts and halts auto-resume
+		const second = await coordinator.handleTurnError("Task stopped due to repeated errors")
+		expect(second).toBe(false)
+		expect(sendAskResponse).toHaveBeenCalledTimes(1)
 	})
 })

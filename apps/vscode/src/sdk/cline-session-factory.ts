@@ -1200,6 +1200,12 @@ export async function buildSessionConfig(input: SessionConfigInput): Promise<Cor
 			: {}),
 		disableMcpSettingsTools: true,
 		mode: mode === "plan" ? "plan" : "act",
+		execution: {
+			loopDetection: {
+				softThreshold: 3,
+				hardThreshold: 5,
+			},
+		},
 		...reasoningConfig,
 		...(maxTokensPerTurn !== undefined ? { maxTokensPerTurn } : {}),
 		...(temperature !== undefined ? { temperature } : {}),

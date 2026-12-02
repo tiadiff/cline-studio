@@ -330,7 +330,7 @@ const USER_BLOCKING_ASKS: ReadonlySet<ClineAsk> = new Set<ClineAsk>([
 	"mistake_limit_reached",
 ])
 
-function doesPlanExplicitlyRequestActSwitch(planText: string): boolean {
+export function doesPlanExplicitlyRequestActSwitch(planText: string): boolean {
 	const normalized = planText
 		.replace(/[*_`"'“”‘’]/g, "")
 		.replace(/\s+/g, " ")
@@ -348,6 +348,77 @@ function doesPlanExplicitlyRequestActSwitch(planText: string): boolean {
 		/\brun_commands\s+(?:is\s+)?(?:not\s+available|disabled)\s+in\s+plan\s+mode\b/i.test(normalized) ||
 		/\bact\s+mode\s*\([^)]*A\)/i.test(normalized)
 	)
+}
+
+/**
+ * Detects Plan Mode follow-up questions that ask whether to execute/apply the
+ * proposed plan now (typically with Yes/No or Execute/Plan-only options), rather
+ * than clarification questions asking *which* design or file to choose.
+ */
+export function isExplicitPlanExecutionConfirmation(question: string, options: string[] = []): boolean {
+	const qNorm = question
+		.replace(/[*_`"'“”‘’]/g, "")
+		.replace(/\s+/g, " ")
+		.trim()
+	if (!qNorm) {
+		return false
+	}
+	if (doesPlanExplicitlyRequestActSwitch([qNorm, ...options].join("\n"))) {
+		return true
+	}
+	if (
+		/^\s*(which|what|where|how|quali|quale|dove|come)\b/i.test(qNorm) ||
+		/\b(which|what)\s+(file|files|option|approach|method|tool|branch|script|command|version|target)\b/i.test(qNorm)
+	) {
+		return false
+	}
+	const asksToExecuteOrProceed =
+		/\b(do you want me to|would you like me to|should i|shall i|may i|can i|ready (?:for me )?to|proceed (?:with|to)|confirm(?: to)?)\b[\s\S]{0,80}\b(execute|run|apply|implement|start|perform|proceed|launch|test|build|fix)\b/i.test(
+			qNorm,
+		) || /\b(vuoi che|posso|procedo|devo)\b[\s\S]{0,60}\b(esegu|avvi|applic|implement|lanc|proced)/i.test(qNorm)
+	if (!asksToExecuteOrProceed) {
+		return false
+	}
+	const normalizedOptions = options.map((o) => o.replace(/\s+/g, " ").trim()).filter(Boolean)
+	if (normalizedOptions.length === 0) {
+		return true
+	}
+	const isExecuteOption = (opt: string) =>
+		!/^\s*(no|don'?t|do not|cancel|abort|wait|hold|just plan|plan only|stay|review|revise|modify|skip)\b/i.test(opt) &&
+		/\b(yes|execute|run|apply|implement|proceed|start|switch|act|go ahead|verify|confirm|ok|si|sì|esegui|procedi|avvia)\b/i.test(
+			opt,
+		)
+	const isDeclineOption = (opt: string) =>
+		/\b(no|cancel|abort|wait|hold|plan only|just plan|stay|review only|later|skip|solo piano)\b/i.test(opt)
+	if (normalizedOptions.length >= 2) {
+		const executeOpts = normalizedOptions.filter(isExecuteOption)
+		const declineOpts = normalizedOptions.filter(isDeclineOption)
+		return executeOpts.length === 1 && executeOpts.length + declineOpts.length === normalizedOptions.length
+	}
+	return isExecuteOption(normalizedOptions[0]!)
+}
+
+/**
+ * Checks whether an autonomous Supervisor decision in Plan Mode approves
+ * immediate execution/implementation (requiring an automatic Act Mode handoff).
+ */
+export function isAffirmativeExecutionAnswer(question: string, answer: string, options: string[] = []): boolean {
+	if (doesPlanExplicitlyRequestActSwitch(answer)) {
+		return true
+	}
+	const aNorm = answer.replace(/\s+/g, " ").trim()
+	if (!aNorm || /^\s*(no|don'?t|do not|cancel|abort|wait|hold|just plan|plan only|stay|skip)\b/i.test(aNorm)) {
+		return false
+	}
+	if (isExplicitPlanExecutionConfirmation(question, options)) {
+		return /\b(yes|approve|approved|proceed|execute|run|apply|implement|start|switch|go ahead|verify|confirm|ok|si|sì|esegui|procedi|avvia)\b/i.test(
+			aNorm,
+		)
+	}
+	const qAsksAction =
+		/\b(execute|run|apply|implement|proceed|start|switch|verify|test|build|fix)\b/i.test(question) &&
+		!/\b(stay in plan|just plan|plan only|read[- ]only)\b/i.test(aNorm)
+	return qAsksAction && /\b(yes|execute|run|apply|implement|proceed|start|switch to act|go ahead)\b/i.test(aNorm)
 }
 
 function createAbortError(message = "Aborted"): Error {
@@ -800,7 +871,7 @@ function synthesizeEvaluationFromReasoning(
 	const looksLikeTruncatedJson = trimmedContent.startsWith("{") || trimmedContent.startsWith("```")
 	const combined = (!looksLikeTruncatedJson && trimmedContent ? trimmedContent : thinkingText || "").trim()
 	const sentences = combined
-		.split(/[\n.]+/)
+		.split(/\n+|(?<=[.!?])\s+/)
 		.map((s) => s.replace(/^[-*•\d.)+\s]+/, "").trim())
 		.filter(
 			(s) =>
@@ -1755,7 +1826,7 @@ export class LocalAiOrchestratorCoordinator {
 				evaluation.requirements.length > 0
 					? "Key Requirements:\n" + evaluation.requirements.map((r, idx) => `${idx + 1}. ${r}`).join("\n")
 					: "",
-				"PLAN MODE RULE: Shell execution and file edits are disabled in Plan Mode. Do NOT execute commands or apply changes now. Inspect only needed files (read-only), then output a concise numbered execution plan in plain text and end your turn so the Orchestrator can approve it and automatically switch to Act Mode.",
+				"PLAN MODE RULE: Shell execution and file edits are disabled in Plan Mode. Do NOT execute commands, apply changes, or call ask_question asking for execution permission now. Inspect only needed files (read-only), then output a concise numbered execution plan in plain text and end your turn so the Orchestrator can approve it and automatically switch to Act Mode.",
 				"</orchestrator_evaluation>",
 			]
 				.filter(Boolean)
@@ -1780,7 +1851,7 @@ export class LocalAiOrchestratorCoordinator {
 				"prompt",
 			)
 			this.lastPlanTurnStartedAt = Date.now()
-			return `${resolvedPrompt}\n\n<orchestrator_evaluation>\nPLAN MODE RULE: Shell execution and file edits are disabled in Plan Mode. Inspect only needed files (read-only), then output a concise numbered execution plan in plain text and end your turn so the Orchestrator can approve it and automatically switch to Act Mode.\n</orchestrator_evaluation>`
+			return `${resolvedPrompt}\n\n<orchestrator_evaluation>\nPLAN MODE RULE: Shell execution and file edits are disabled in Plan Mode. Do NOT call ask_question to ask for execution permission. Inspect only needed files (read-only), then output a concise numbered execution plan in plain text and end your turn so the Orchestrator can approve it and automatically switch to Act Mode.\n</orchestrator_evaluation>`
 		} finally {
 			if (this.evaluationGeneration === evalGen) {
 				this.startedAt = undefined
@@ -1827,21 +1898,40 @@ export class LocalAiOrchestratorCoordinator {
 		}, 500)
 	}
 
-	private async triggerActModeFromHandoff(): Promise<void> {
-		if (!this.enabled || this.options.getCurrentMode() !== "plan") {
-			return
+	private async switchToActModeWithRetry(options?: {
+		onRetry?: (delayMs: number) => void
+		shouldContinue?: () => boolean
+	}): Promise<boolean> {
+		const shouldContinue = options?.shouldContinue ?? (() => this.enabled && this.options.getCurrentMode() === "plan")
+		if (!shouldContinue()) {
+			return false
 		}
-		const delays = [300, 800]
 		let switched = await this.options.triggerActMode()
-		for (const delay of delays) {
-			if (switched !== false || !this.enabled || this.options.getCurrentMode() !== "plan") {
+		for (const retryDelay of [300, 800, 1500]) {
+			if (switched !== false || !shouldContinue()) {
 				break
 			}
-			await new Promise((resolve) => setTimeout(resolve, delay))
-			if (!this.enabled || this.options.getCurrentMode() !== "plan") {
-				return
+			options?.onRetry?.(retryDelay)
+			await new Promise((resolve) => setTimeout(resolve, retryDelay))
+			if (!shouldContinue()) {
+				return false
 			}
 			switched = await this.options.triggerActMode()
+		}
+		return switched !== false
+	}
+
+	private async triggerActModeFromHandoff(): Promise<void> {
+		const switched = await this.switchToActModeWithRetry({
+			shouldContinue: () => this.enabled && this.options.getCurrentMode() === "plan",
+		})
+		if (!switched && this.enabled && this.options.getCurrentMode() === "plan") {
+			Logger.warn("[LocalAiOrchestrator] triggerActModeFromHandoff could not switch out of Plan Mode after retries")
+			this.emitInfoMessage(
+				this.allocateCardTs(),
+				`## ⚠️ AI Supervisor — Act Mode Handoff Failed\n\nAttempted to switch automatically to **Act Mode** after retries, but the session is still in **Plan Mode**. Switch manually to **Act Mode** to run commands.`,
+				"plan",
+			)
 		}
 	}
 
@@ -1856,15 +1946,18 @@ export class LocalAiOrchestratorCoordinator {
 		}
 		const isPlanMode = this.options.getCurrentMode() === "plan"
 		const combinedQuestionText = [question, ...options].join("\n")
+		const wantsExplicitActSwitch = doesPlanExplicitlyRequestActSwitch(combinedQuestionText)
+		const wantsExecutionConfirmation =
+			!this.isCurrentTaskInformational && isExplicitPlanExecutionConfirmation(question, options)
 		if (
 			isPlanMode &&
-			doesPlanExplicitlyRequestActSwitch(combinedQuestionText) &&
+			(wantsExplicitActSwitch || wantsExecutionConfirmation) &&
 			!findDestructiveOperationInText(combinedQuestionText)
 		) {
 			const cardTs = this.allocateCardTs()
 			this.emitInfoMessage(
 				cardTs,
-				`## 🛡️ AI Supervisor — Act Mode Handoff\n\n**⚡ Orchestrator Action:** Plan Mode asked to switch to **Act Mode**. Automatically triggering **Act Mode**...`,
+				`## 🛡️ AI Supervisor — Act Mode Handoff\n\n**⚡ Orchestrator Action:** Plan Mode asked for execution confirmation / **Act Mode** switch. Automatically triggering **Act Mode**...`,
 				"plan",
 			)
 			setTimeout(() => {
@@ -1901,7 +1994,14 @@ export class LocalAiOrchestratorCoordinator {
 				"Autonomous AI Supervisor. The user is away; decide for the coding agent so work continues. Never ask questions back.",
 				"SAFETY: Never pick or propose destructive actions (broad deletes, rm -rf, git reset --hard, git clean, force push, dropping data, formatting, killing system/AI processes, touching .git/models/secrets). Prefer the safest reversible option.",
 				"If OPTIONS are given, return the exact text of the best option; otherwise give one concrete instruction (max 2 sentences).",
-				'Respond ONLY with valid JSON: {"answer": "<exact option or instruction>", "reason": "<1 short sentence>"}',
+				...(isPlanMode && !this.isCurrentTaskInformational
+					? [
+							'We are currently in Plan Mode. If your decision approves executing commands, applying edits, or running the proposed plan now, set "switchToAct": true; otherwise false.',
+						]
+					: []),
+				isPlanMode && !this.isCurrentTaskInformational
+					? 'Respond ONLY with valid JSON: {"answer": "<exact option or instruction>", "reason": "<1 short sentence>", "switchToAct": true}'
+					: 'Respond ONLY with valid JSON: {"answer": "<exact option or instruction>", "reason": "<1 short sentence>"}',
 			].join("\n")
 			const userPrompt = [
 				this.getEffectivePromptContextForAudit(),
@@ -1941,6 +2041,32 @@ export class LocalAiOrchestratorCoordinator {
 			}
 
 			const finalAnswer = this.makeAnswerSafe(answer || fallback, options)
+			const shouldSwitchToAct =
+				isPlanMode &&
+				!this.isCurrentTaskInformational &&
+				!findDestructiveOperationInText(`${question}\n${finalAnswer}`) &&
+				(parsed?.switchToAct === true || isAffirmativeExecutionAnswer(question, finalAnswer, options))
+
+			if (shouldSwitchToAct) {
+				this.emitInfoMessage(
+					cardTs,
+					[
+						`## 🛡️ AI Supervisor — Autonomous Decision & Act Handoff • \`${formatDuration(Date.now() - opStartMs)}\``,
+						`> **Question:** ${question.replace(/\n/g, " ").slice(0, 300)}`,
+						`**Decision:** ${finalAnswer}`,
+						reason ? `**Reason:** ${reason}` : "",
+						`**⚡ Orchestrator Action:** Plan execution approved in **Plan Mode**. Automatically triggering **Act Mode**...`,
+					]
+						.filter(Boolean)
+						.join("\n\n"),
+					cardPhase,
+				)
+				setTimeout(() => {
+					void this.triggerActModeFromHandoff()
+				}, 0)
+				return `Plan approved (${finalAnswer}) — switching to Act Mode now. Stop calling tools in Plan Mode and wait for Act Mode.`
+			}
+
 			this.emitInfoMessage(
 				cardTs,
 				[
@@ -1959,7 +2085,19 @@ export class LocalAiOrchestratorCoordinator {
 				return undefined
 			}
 			Logger.warn("[LocalAiOrchestrator] Autonomous question decision failed, using fallback:", error)
-			return this.makeAnswerSafe(fallback, options)
+			const safeFallback = this.makeAnswerSafe(fallback, options)
+			if (
+				isPlanMode &&
+				!this.isCurrentTaskInformational &&
+				!findDestructiveOperationInText(`${question}\n${safeFallback}`) &&
+				isAffirmativeExecutionAnswer(question, safeFallback, options)
+			) {
+				setTimeout(() => {
+					void this.triggerActModeFromHandoff()
+				}, 0)
+				return `Plan approved (${safeFallback}) — switching to Act Mode now. Stop calling tools in Plan Mode and wait for Act Mode.`
+			}
+			return safeFallback
 		} finally {
 			if (this.evaluationGeneration === evalGen) {
 				this.startedAt = undefined
@@ -1995,7 +2133,11 @@ export class LocalAiOrchestratorCoordinator {
 		if (!(tailMessage?.type === "ask" && tailMessage.ask && USER_BLOCKING_ASKS.has(tailMessage.ask))) {
 			return false
 		}
-		if (tailMessage.ask === "followup" && doesPlanExplicitlyRequestActSwitch(tailMessage.text ?? "")) {
+		if (
+			tailMessage.ask === "followup" &&
+			(doesPlanExplicitlyRequestActSwitch(tailMessage.text ?? "") ||
+				(!this.isCurrentTaskInformational && isExplicitPlanExecutionConfirmation(tailMessage.text ?? "")))
+		) {
 			return false
 		}
 		return true
@@ -2928,25 +3070,16 @@ export class LocalAiOrchestratorCoordinator {
 		if (pendingAction.type === "trigger_act") {
 			const actSwitchStart = Date.now()
 			try {
-				let switched = await this.options.triggerActMode()
+				const switched = await this.switchToActModeWithRetry({
+					shouldContinue: () => this.isEvaluationCurrent(evalGen),
+					onRetry: (retryDelay) => {
+						pendingAction.pushLog(`Act Mode switch returned \`false\`; retrying after \`${retryDelay}ms\`...`)
+					},
+				})
 				if (!this.isEvaluationCurrent(evalGen)) {
 					return
 				}
-				for (const retryDelay of [300, 800]) {
-					if (switched !== false) {
-						break
-					}
-					pendingAction.pushLog(`Act Mode switch returned \`false\`; retrying after \`${retryDelay}ms\`...`)
-					await new Promise((resolve) => setTimeout(resolve, retryDelay))
-					if (!this.isEvaluationCurrent(evalGen)) {
-						return
-					}
-					switched = await this.options.triggerActMode()
-					if (!this.isEvaluationCurrent(evalGen)) {
-						return
-					}
-				}
-				if (switched === false) {
+				if (!switched) {
 					throw new Error("rebuildSessionForMode('act') returned false after retries")
 				}
 				const actSwitchMs = Date.now() - actSwitchStart
@@ -3610,7 +3743,8 @@ export class LocalAiOrchestratorCoordinator {
 			}
 
 			const msg = err instanceof Error ? err.message : String(err)
-			const isGatewayFailure = ttftTimedOut || /HTTP (502|503|504)/.test(msg)
+			const isGatewayFailure =
+				ttftTimedOut || /HTTP (502|503|504)/.test(msg) || (/HTTP 500/.test(msg) && /failed to load/i.test(msg))
 			if (isGatewayFailure && allowSelfRecovery) {
 				delegatedToRetry = true
 				pushLog(`⚠️ Execution stalled (${ttftTimedOut ? "75s TTFT/swap timeout" : msg}). Starting self-recovery...`)

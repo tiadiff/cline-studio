@@ -3,7 +3,10 @@ import { beforeEach, describe, expect, it, vi } from "vitest"
 import {
 	applyPlanSafetyGuard,
 	buildAutonomousContinuationPrompt,
+	doesPlanExplicitlyRequestActSwitch,
 	findDestructiveOperationInText,
+	isAffirmativeExecutionAnswer,
+	isExplicitPlanExecutionConfirmation,
 	LocalAiOrchestratorCoordinator,
 	ORCHESTRATOR_AUTONOMOUS_CONTEXT_PREFIX,
 	ORCHESTRATOR_REVISION_PREFIX,
@@ -42,6 +45,226 @@ describe("LocalAiOrchestratorCoordinator", () => {
 		clineMessages = []
 		planModelId = "Qwen3.6-27B-CoderX-48K-115toks"
 		actModelId = "Qwen3.6-27B-CoderX-32K-125toks"
+	})
+
+	describe("Plan-to-Act ask_question handoff & HTTP 500 failed-to-load recovery", () => {
+		it("detects binary execution confirmations without misclassifying option-selection questions", () => {
+			expect(
+				isExplicitPlanExecutionConfirmation("Do you want me to execute sync_fork.ps1 now and verify its functionality?", [
+					"Yes, execute and verify",
+					"No, just plan",
+				]),
+			).toBe(true)
+			expect(isExplicitPlanExecutionConfirmation("Which file should I inspect?", ["sync_fork.ps1", "sync_fork.sh"])).toBe(
+				false,
+			)
+			expect(
+				isAffirmativeExecutionAnswer("Run sync_fork.ps1?", "Yes, execute and verify", ["Yes, execute and verify", "No"]),
+			).toBe(true)
+			expect(
+				isAffirmativeExecutionAnswer("Run sync_fork.ps1?", "No, just plan", ["Yes, execute and verify", "No, just plan"]),
+			).toBe(false)
+			expect(doesPlanExplicitlyRequestActSwitch("Ready to move to Act Mode now.")).toBe(true)
+		})
+
+		it("triggers Act Mode immediately when Plan Mode ask_question asks to execute sync_fork.ps1 with Yes/No options", async () => {
+			const originalFetch = globalThis.fetch
+			const fetchSpy = vi.fn()
+			globalThis.fetch = fetchSpy as unknown as typeof fetch
+
+			try {
+				const coordinator = createCoordinator(true)
+				currentMode = "plan"
+
+				const answer = await coordinator.decideAnswerForQuestion(
+					"Do you want me to execute sync_fork.ps1 now and verify its functionality?",
+					["Yes, execute and verify", "No, just plan"],
+				)
+
+				expect(answer).toContain("Switching to Act Mode now")
+				expect(fetchSpy).not.toHaveBeenCalled()
+				await new Promise((resolve) => setTimeout(resolve, 25))
+				expect(triggerActModeMock).toHaveBeenCalledTimes(1)
+			} finally {
+				globalThis.fetch = originalFetch
+			}
+		})
+
+		it("triggers Act Mode when Supervisor LLM returns switchToAct: true on a multi-choice Plan Mode question", async () => {
+			const originalFetch = globalThis.fetch
+			globalThis.fetch = vi.fn(async (url: string | URL | Request) => {
+				const urlStr = typeof url === "string" ? url : url.toString()
+				if (urlStr.includes("/_localai/status")) {
+					return new Response(
+						JSON.stringify({
+							loadedModels: ["Qwen3.6-27B-CoderX-48K-115toks"],
+							modelVramBytes: {},
+						}),
+						{ status: 200 },
+					)
+				}
+				return new Response(
+					JSON.stringify({
+						choices: [
+							{
+								message: {
+									content: JSON.stringify({
+										answer: "Run sync_fork.ps1 with -Verify",
+										reason: "The user asked to run and test the script.",
+										switchToAct: true,
+									}),
+								},
+							},
+						],
+					}),
+					{ status: 200 },
+				)
+			}) as unknown as typeof fetch
+
+			try {
+				const coordinator = createCoordinator(true)
+				currentMode = "plan"
+
+				const answer = await coordinator.decideAnswerForQuestion("Which command should I execute first?", [
+					"Run sync_fork.ps1 with -Verify",
+					"Run dry-run inspection only",
+				])
+
+				expect(answer).toContain("Plan approved (Run sync_fork.ps1 with -Verify)")
+				expect(answer).toContain("switching to Act Mode now")
+				await new Promise((resolve) => setTimeout(resolve, 25))
+				expect(triggerActModeMock).toHaveBeenCalledTimes(1)
+			} finally {
+				globalThis.fetch = originalFetch
+			}
+		})
+
+		it("does not trigger Act Mode for informational tasks or destructive confirmation prompts", async () => {
+			const originalFetch = globalThis.fetch
+			globalThis.fetch = vi.fn(async (url: string | URL | Request) => {
+				const urlStr = typeof url === "string" ? url : url.toString()
+				if (urlStr.includes("/_localai/status")) {
+					return new Response(JSON.stringify({ loadedModels: [], modelVramBytes: {} }), { status: 200 })
+				}
+				return new Response(
+					JSON.stringify({
+						choices: [
+							{
+								message: {
+									content: JSON.stringify({
+										answer: "Explain only without executing",
+										reason: "Informational prompt.",
+										switchToAct: true,
+									}),
+								},
+							},
+						],
+					}),
+					{ status: 200 },
+				)
+			}) as unknown as typeof fetch
+
+			try {
+				const coordinator = createCoordinator(true)
+				currentMode = "plan"
+				await coordinator.evaluateUserPrompt("Should I git commit?", "Should I git commit?")
+
+				const infoAnswer = await coordinator.decideAnswerForQuestion("Do you want me to execute git commit now?", [
+					"Yes, execute and verify",
+					"Explain only without executing",
+				])
+				expect(infoAnswer).toBe("Explain only without executing")
+				await new Promise((resolve) => setTimeout(resolve, 25))
+				expect(triggerActModeMock).not.toHaveBeenCalled()
+
+				const coordinator2 = createCoordinator(true)
+				globalThis.fetch = vi.fn(async () => {
+					return new Response(
+						JSON.stringify({
+							choices: [
+								{
+									message: {
+										content: JSON.stringify({
+											answer: "Yes, run git reset --hard",
+											reason: "User requested.",
+											switchToAct: true,
+										}),
+									},
+								},
+							],
+						}),
+						{ status: 200 },
+					)
+				}) as unknown as typeof fetch
+				const destructiveAnswer = await coordinator2.decideAnswerForQuestion(
+					"Do you want me to execute git reset --hard HEAD~1 now?",
+					["Yes, run git reset --hard", "Cancel"],
+				)
+				expect(destructiveAnswer).toBe("Cancel")
+				await new Promise((resolve) => setTimeout(resolve, 25))
+				expect(triggerActModeMock).not.toHaveBeenCalled()
+			} finally {
+				globalThis.fetch = originalFetch
+			}
+		})
+
+		it("recovers from HTTP 500 'failed to load' during Supervisor evaluation and retries once", async () => {
+			const originalFetch = globalThis.fetch
+			let completionCalls = 0
+			globalThis.fetch = vi.fn(async (url: string | URL | Request) => {
+				const urlStr = typeof url === "string" ? url : url.toString()
+				if (urlStr.includes("/_localai/status")) {
+					return new Response(JSON.stringify({ loadedModels: [], modelVramBytes: {} }), { status: 200 })
+				}
+				if (urlStr.includes("/v1/chat/completions")) {
+					completionCalls += 1
+					if (completionCalls === 1) {
+						return new Response('{"error":{"message":"failed to load model"}}', { status: 500 })
+					}
+					return new Response(
+						JSON.stringify({
+							choices: [
+								{
+									message: {
+										content: JSON.stringify({
+											valid: true,
+											score: 9,
+											reasoning: "Execution plan cleanly covers sync_fork.ps1 and verification.",
+											missingPoints: [],
+											suggestedModifications: [],
+											requiresActExecution: true,
+										}),
+									},
+								},
+							],
+						}),
+						{ status: 200 },
+					)
+				}
+				return new Response(JSON.stringify({ data: [{ id: "Qwen3.6-35B-Coding-Avanzato-60toks" }] }), { status: 200 })
+			}) as unknown as typeof fetch
+
+			try {
+				const coordinator = createCoordinator(true)
+				currentMode = "plan"
+				clineMessages = [
+					{ ts: 100, type: "say", say: "task", text: "Run sync_fork.ps1 and test if it works", partial: false },
+					{
+						ts: 200,
+						type: "say",
+						say: "plan_completion_result",
+						text: "Execution plan:\n1. Run sync_fork.ps1\n2. Verify tests",
+						partial: false,
+					},
+				]
+
+				await coordinator.handlePlanTurnCompleted()
+				expect(completionCalls).toBe(2)
+				expect(triggerActModeMock).toHaveBeenCalledTimes(1)
+			} finally {
+				globalThis.fetch = originalFetch
+			}
+		})
 	})
 
 	function createCoordinator(

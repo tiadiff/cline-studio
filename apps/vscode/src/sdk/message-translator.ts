@@ -2260,8 +2260,9 @@ export function translateSessionEvent(event: CoreSessionEvent, state: MessageTra
 		}
 
 		case "team_progress":
-		case "pending_prompts": {
-			// These are handled by the team/subagent system, not translated
+		case "pending_prompts":
+		case "session_snapshot": {
+			// These are handled by internal runtime / team subsystems, not translated
 			// to ClineMessages at this layer
 			break
 		}

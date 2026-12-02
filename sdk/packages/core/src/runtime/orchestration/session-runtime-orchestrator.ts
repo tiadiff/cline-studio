@@ -370,6 +370,31 @@ export interface SessionRuntimeOrchestratorDeps {
 /** Connection overrides applied via `updateConnection`. */
 export type ConnectionOverrides = ConnectionUpdate;
 
+/**
+ * Inspects a tool result payload for array-shaped batch tools (such as
+ * `read_files` or `search_codebase`) whose outer result lacks `isError: true`
+ * even though every individual item failed (`success === false`).
+ */
+function extractAllFailedBatchErrorText(output: unknown): string | undefined {
+	if (!Array.isArray(output) || output.length === 0) {
+		return undefined;
+	}
+	const errors: string[] = [];
+	for (const item of output) {
+		if (!item || typeof item !== "object") {
+			return undefined;
+		}
+		const record = item as { success?: unknown; error?: unknown };
+		if (record.success !== false) {
+			return undefined;
+		}
+		if (typeof record.error === "string" && record.error.trim().length > 0) {
+			errors.push(record.error.trim());
+		}
+	}
+	return errors.length > 0 ? errors.join("; ") : "All batch operations failed";
+}
+
 // =============================================================================
 // SessionRuntime orchestrator
 // =============================================================================
@@ -1505,15 +1530,20 @@ export class SessionRuntime {
 				const resultPart = event.message.content.find(
 					(part) => part.type === "tool-result",
 				);
-				const isError =
+				const isExplicitError =
 					resultPart?.type === "tool-result" && resultPart.isError === true;
-				const errorText = isError
+				const batchFailureError =
+					!isExplicitError && resultPart?.type === "tool-result"
+						? extractAllFailedBatchErrorText(resultPart.output)
+						: undefined;
+				const isError = isExplicitError || batchFailureError !== undefined;
+				const errorText = isExplicitError
 					? formatToolResultError(
 							resultPart?.type === "tool-result"
 								? resultPart.output
 								: undefined,
 						)
-					: undefined;
+					: batchFailureError;
 				const record: ToolCallRecord = {
 					id: event.toolCall.toolCallId,
 					name: event.toolCall.toolName,
@@ -1722,7 +1752,7 @@ export class SessionRuntime {
 					content: [{ type: "text", text: outcome.message }],
 				});
 				this.activeRuntime?.abort(outcome.reason ?? outcome.message);
-			} else {
+			} else if (outcome.limitReached) {
 				this.loopTracker.reset();
 			}
 		});

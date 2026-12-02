@@ -336,6 +336,11 @@ export async function getLatestGitCommitHash(cwd: string): Promise<string | null
 		const { stdout } = await execAsync("git rev-parse HEAD", { cwd })
 		return stdout.trim() || null
 	} catch (error) {
+		const msg = error instanceof Error ? error.message : String(error)
+		if (/unknown revision or path not in the working tree|ambiguous argument 'HEAD'|needed a single revision/i.test(msg)) {
+			// Freshly initialized repositories with no commits yet (unborn HEAD) legitimately have no HEAD hash.
+			return null
+		}
 		Logger.error("Error getting latest git commit hash:", error)
 		return null
 	}

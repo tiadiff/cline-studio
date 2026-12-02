@@ -403,6 +403,10 @@ export class SdkModeCoordinator {
 	private async cancelRunningTurnForModeChange(oldManager: SdkSessionHost, oldSessionId: string): Promise<void> {
 		this.options.interactions.clearPending("Mode changed")
 		this.options.messages.cancelPendingSave()
+		// Transition turn phase and running flag BEFORE aborting so the aborted turn's
+		// async `done` event cannot re-enter `onTurnCompleted()` while mode switch is mid-flight.
+		this.options.setTurnPhase("resumable")
+		this.options.sessions.setRunning(false)
 		try {
 			await oldManager.abort(oldSessionId)
 		} catch (error) {
@@ -410,7 +414,6 @@ export class SdkModeCoordinator {
 				Logger.error("[SdkController] Failed to abort old session during mode change:", error)
 			}
 		}
-		this.options.sessions.setRunning(false)
 
 		const task = this.options.getTask()
 		if (task?.messageStateHandler) {

@@ -50,7 +50,7 @@ export interface RecordMistakeInput {
 }
 
 export type MistakeOutcome =
-	| { action: "continue"; guidance?: string }
+	| { action: "continue"; guidance?: string; limitReached?: boolean }
 	| { action: "stop"; message: string; reason?: string };
 
 export interface MistakeTrackerOptions {
@@ -132,7 +132,7 @@ export class MistakeTracker {
 				this.options.appendRecoveryNotice(guidance, input.reason);
 			}
 			this.consecutiveMistakes = 0;
-			return { action: "continue", guidance };
+			return { action: "continue", guidance, limitReached: true };
 		}
 
 		return {

@@ -521,6 +521,33 @@ describe("SdkTaskControlCoordinator", () => {
 		expect(state.task?.taskId).toBe("task-1")
 		expect(options.postStateToWebview).toHaveBeenCalledOnce()
 	})
+
+	it("serializes cancelTask settlement inside rebuilds.runExclusive after aborting", async () => {
+		const order: string[] = []
+		const activeSession = makeActiveSession()
+		const task = makeTask("session-1")
+		const { coordinator, options } = makeCoordinator({ activeSession, task })
+		options.rebuilds.runExclusive.mockImplementation(async (operation: () => Promise<unknown>) => {
+			order.push("exclusive:enter")
+			const result = await operation()
+			order.push("exclusive:exit")
+			return result
+		})
+		options.sessions.setRunning.mockImplementation((running: boolean) => {
+			order.push(`setRunning:${String(running)}`)
+		})
+		options.messages.appendAndEmit.mockImplementation(() => {
+			order.push("appendAndEmit:resume_task")
+		})
+		options.postStateToWebview.mockImplementation(async () => {
+			order.push("postState")
+		})
+
+		await coordinator.cancelTask()
+
+		expect(options.rebuilds.runExclusive).toHaveBeenCalledOnce()
+		expect(order).toEqual(["exclusive:enter", "setRunning:false", "appendAndEmit:resume_task", "postState", "exclusive:exit"])
+	})
 })
 
 function makeCoordinator(input: Partial<MakeCoordinatorInput> = {}) {
@@ -579,6 +606,7 @@ function makeCoordinator(input: Partial<MakeCoordinatorInput> = {}) {
 		clearTaskSettings: vi.fn().mockResolvedValue(undefined),
 		rebuilds: {
 			runTaskTransition: vi.fn(async (operation: () => Promise<unknown>) => operation()),
+			runExclusive: vi.fn(async (operation: () => Promise<unknown>) => operation()),
 		},
 	} as unknown as SdkTaskControlCoordinatorOptions & {
 		sessions: SdkTaskControlCoordinatorOptions["sessions"] & {
@@ -604,7 +632,7 @@ function makeCoordinator(input: Partial<MakeCoordinatorInput> = {}) {
 		setTurnPhase: ReturnType<typeof vi.fn>
 		postStateToWebview: ReturnType<typeof vi.fn>
 		clearTaskSettings: ReturnType<typeof vi.fn>
-		rebuilds: { runTaskTransition: ReturnType<typeof vi.fn> }
+		rebuilds: { runTaskTransition: ReturnType<typeof vi.fn>; runExclusive: ReturnType<typeof vi.fn> }
 	}
 
 	return {

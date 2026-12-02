@@ -3344,3 +3344,143 @@ describe("question continuation context", () => {
 		}
 	});
 });
+
+describe("batch failures and loop tracker persistence", () => {
+	it("treats all-failed ToolOperationResult[] outputs as turn failures toward MistakeTracker while allowing partial success", async () => {
+		const createBatchTool = (allFail: boolean): AgentTool => ({
+			name: "read_files",
+			description: "Batch read",
+			inputSchema: { type: "object" },
+			execute: async () =>
+				allFail
+					? [{ path: ".git", success: false, error: "Path is a directory" }]
+					: [
+							{ path: ".git", success: false, error: "Path is a directory" },
+							{ path: "README.md", success: true, content: "hello" },
+						],
+		});
+
+		let failTurns = 0;
+		const failingModel: AgentModel = {
+			async stream() {
+				failTurns += 1;
+				return (async function* () {
+					if (failTurns <= 4) {
+						yield {
+							type: "tool-call-delta" as const,
+							toolCallId: `rf-${failTurns}`,
+							toolName: "read_files",
+							inputText: JSON.stringify({ targets: [{ path: ".git" }] }),
+						};
+						yield { type: "finish" as const, reason: "tool-calls" as const };
+					} else {
+						yield { type: "text-delta" as const, text: "Unreachable." };
+						yield { type: "finish" as const, reason: "stop" as const };
+					}
+				})();
+			},
+		};
+		const failingSession = new SessionRuntime(
+			makeAgentConfig({
+				execution: { maxConsecutiveMistakes: 2 },
+				tools: [createBatchTool(true)],
+			}),
+			{
+				createAgentRuntimeImpl: (config) =>
+					createAgentRuntime({ ...config, model: failingModel }),
+			},
+		);
+		const failResult = await failingSession.run("Read files");
+		expect(failTurns).toBe(2);
+		expect(failResult.finishReason).toBe("aborted");
+
+		let mixedTurns = 0;
+		const mixedModel: AgentModel = {
+			async stream() {
+				mixedTurns += 1;
+				return (async function* () {
+					if (mixedTurns <= 3) {
+						yield {
+							type: "tool-call-delta" as const,
+							toolCallId: `mix-${mixedTurns}`,
+							toolName: "read_files",
+							inputText: JSON.stringify({ targets: [{ path: ".git" }, { path: "README.md" }] }),
+						};
+						yield { type: "finish" as const, reason: "tool-calls" as const };
+					} else {
+						yield { type: "text-delta" as const, text: "Done." };
+						yield { type: "finish" as const, reason: "stop" as const };
+					}
+				})();
+			},
+		};
+		const mixedSession = new SessionRuntime(
+			makeAgentConfig({
+				execution: { maxConsecutiveMistakes: 2 },
+				tools: [createBatchTool(false)],
+			}),
+			{
+				createAgentRuntimeImpl: (config) =>
+					createAgentRuntime({ ...config, model: mixedModel }),
+			},
+		);
+		const mixedResult = await mixedSession.run("Read mixed");
+		expect(mixedTurns).toBe(4);
+		expect(mixedResult.finishReason).toBe("completed");
+	});
+
+	it("does not reset LoopDetectionTracker on intermediate mistakes below maxConsecutiveMistakes", async () => {
+		const execute = vi.fn(async () => {
+			throw new Error("ENOENT: missing");
+		});
+		const probeTool: AgentTool = {
+			name: "failing_probe",
+			description: "Failing probe",
+			inputSchema: { type: "object" },
+			execute,
+		};
+
+		let turns = 0;
+		const loopingModel: AgentModel = {
+			async stream() {
+				turns += 1;
+				return (async function* () {
+					if (turns <= 7) {
+						yield {
+							type: "tool-call-delta" as const,
+							toolCallId: `probe-${turns}`,
+							toolName: "failing_probe",
+							inputText: JSON.stringify({ path: "missing.txt" }),
+						};
+						yield { type: "finish" as const, reason: "tool-calls" as const };
+					} else {
+						yield { type: "text-delta" as const, text: "Finished." };
+						yield { type: "finish" as const, reason: "stop" as const };
+					}
+				})();
+			},
+		};
+		const session = new SessionRuntime(
+			makeAgentConfig({
+				execution: {
+					maxConsecutiveMistakes: 10,
+					loopDetection: {
+						softThreshold: 3,
+						hardThreshold: 5,
+					},
+				},
+				tools: [probeTool],
+			}),
+			{
+				createAgentRuntimeImpl: (config) =>
+					createAgentRuntime({ ...config, model: loopingModel }),
+			},
+		);
+
+		const result = await session.run("Probe repeatedly");
+		// Calls 1 and 2 execute and fail; calls 3 and 4 are soft-blocked before execute;
+		// call 5 hits hardThreshold and aborts the run without letting LoopDetectionTracker reset.
+		expect(execute).toHaveBeenCalledTimes(2);
+		expect(result.finishReason).toBe("aborted");
+	});
+});

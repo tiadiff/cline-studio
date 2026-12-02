@@ -929,6 +929,42 @@ describe("SdkModeCoordinator", () => {
 			expect(coordinator.consumeModeSwitchNotice("new-session")).toBeNull()
 		})
 	})
+
+	it("clears isRunning and marks turn phase resumable BEFORE awaiting abort during mode switch", async () => {
+		const callOrder: string[] = []
+		let resolveAbort: (() => void) | undefined
+		const abortPromise = new Promise<void>((resolve) => {
+			resolveAbort = resolve
+		})
+		const activeSession = makeActiveSession({ isRunning: true })
+		activeSession.sdkHost.abort = vi.fn(async () => {
+			callOrder.push("abort:start")
+			await abortPromise
+			callOrder.push("abort:end")
+		})
+		const task = makeTask("old-session")
+		const { coordinator, options } = makeCoordinator({ activeSession, task, mode: "plan" })
+		options.setTurnPhase.mockImplementation((phase: string) => {
+			callOrder.push(`setTurnPhase:${phase}`)
+		})
+		options.sessions.setRunning.mockImplementation((running: boolean) => {
+			callOrder.push(`setRunning:${String(running)}`)
+		})
+
+		const switchPromise = coordinator.togglePlanActMode("act")
+		await Promise.resolve()
+		await Promise.resolve()
+
+		expect(callOrder.indexOf("setTurnPhase:resumable")).toBeGreaterThanOrEqual(0)
+		expect(callOrder.indexOf("setRunning:false")).toBeGreaterThanOrEqual(0)
+		const abortStartIdx = callOrder.indexOf("abort:start")
+		expect(abortStartIdx).toBeGreaterThanOrEqual(0)
+		expect(callOrder.indexOf("setTurnPhase:resumable")).toBeLessThan(abortStartIdx)
+		expect(callOrder.indexOf("setRunning:false")).toBeLessThan(abortStartIdx)
+
+		resolveAbort?.()
+		await switchPromise
+	})
 })
 
 function makeCoordinator(input: Partial<MakeCoordinatorInput> = {}) {

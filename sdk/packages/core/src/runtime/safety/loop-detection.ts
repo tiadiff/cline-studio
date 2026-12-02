@@ -333,7 +333,7 @@ export function checkRepeatedToolCall(
 		const urlSoftThreshold = Math.min(config.softThreshold, WEB_URL_SOFT_LIMIT);
 		const urlHardThreshold = Math.min(config.hardThreshold, WEB_URL_HARD_LIMIT);
 		urlHard = urlCount >= urlHardThreshold;
-		urlSoft = !urlHard && urlCount === urlSoftThreshold;
+		urlSoft = !urlHard && urlCount >= urlSoftThreshold;
 	}
 
 	// Dedicated consecutive web-research thrashing guard (resets on any non-web tool).
@@ -343,13 +343,10 @@ export function checkRepeatedToolCall(
 		: 0;
 	const webCount = state.consecutiveWebResearchCount;
 	const webHard = isWebCall && webCount >= WEB_RESEARCH_HARD_LIMIT;
-	const webSoft = isWebCall && !webHard && webCount === WEB_RESEARCH_SOFT_LIMIT;
+	const webSoft = isWebCall && !webHard && webCount >= WEB_RESEARCH_SOFT_LIMIT;
 
 	const baseHard = effectiveCount >= config.hardThreshold;
-	const baseSoft =
-		state.consecutiveIdenticalCount === config.softThreshold ||
-		(effectiveCount === config.softThreshold &&
-			state.consecutiveIdenticalCount < config.softThreshold);
+	const baseSoft = !baseHard && effectiveCount >= config.softThreshold;
 
 	if (baseHard || urlHard || webHard) {
 		let customMessage: string | undefined;

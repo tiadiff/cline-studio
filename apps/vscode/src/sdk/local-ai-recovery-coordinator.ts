@@ -52,9 +52,7 @@ export function parseContextOverflowError(errorMessage?: string): ParsedContextO
 		}
 	}
 	// OpenAI: "This model's maximum context length is 49152 tokens. However, your messages resulted in 55872 tokens."
-	const openAiMatch = errorMessage.match(
-		/maximum\s+context\s+length\s+is\s+(\d+)\s*tokens?.*?(\d+)\s*tokens?/i,
-	)
+	const openAiMatch = errorMessage.match(/maximum\s+context\s+length\s+is\s+(\d+)\s*tokens?.*?(\d+)\s*tokens?/i)
 	if (openAiMatch) {
 		return {
 			availableContextTokens: Number(openAiMatch[1]),
@@ -130,7 +128,8 @@ export class LocalAiRecoveryCoordinator {
 		const isLoopAbort = Boolean(
 			customPrompt &&
 				(customPrompt.includes("consecutive identical calls") ||
-					customPrompt.includes("stopping to avoid a loop")),
+					customPrompt.includes("stopping to avoid a loop") ||
+					customPrompt.includes("stopped due to repeated errors")),
 		)
 
 		if (isLoopAbort && this.loopAttemptTimestamps.length >= this.maxLoopRecoveryAttempts) {

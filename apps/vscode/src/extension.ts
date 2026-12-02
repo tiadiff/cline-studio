@@ -197,16 +197,11 @@ export async function activate(context: vscode.ExtensionContext) {
 				}
 			} catch {}
 
-			const panel = vscode.window.createWebviewPanel(
-				"cline-studio.fullScreenView",
-				panelTitle,
-				column,
-				{
-					enableScripts: true,
-					retainContextWhenHidden: true,
-					localResourceRoots: [vscode.Uri.file(context.extensionPath)],
-				},
-			)
+			const panel = vscode.window.createWebviewPanel("cline-studio.fullScreenView", panelTitle, column, {
+				enableScripts: true,
+				retainContextWhenHidden: true,
+				localResourceRoots: [vscode.Uri.file(context.extensionPath)],
+			})
 			try {
 				panel.iconPath = vscode.Uri.file(path.join(context.extensionPath, "assets", "icons", "icon.png"))
 			} catch {}
@@ -220,6 +215,23 @@ export async function activate(context: vscode.ExtensionContext) {
 		}),
 	)
 
+	/**
+	 * Applies a VS Code editor layout while tolerating hosts (e.g. kiosk shells)
+	 * where `workbench.action.setEditorLayout` is not registered.
+	 */
+	const applyStudioEditorLayout = async (layout: { orientation: number; groups: Array<{ size: number }> }): Promise<void> => {
+		try {
+			await vscode.commands.executeCommand("workbench.action.setEditorLayout", layout)
+		} catch (layoutErr) {
+			const msg = layoutErr instanceof Error ? layoutErr.message : String(layoutErr)
+			if (/not found/i.test(msg)) {
+				Logger.debug(`Skipping workbench.action.setEditorLayout (command unavailable in host): ${msg}`)
+				return
+			}
+			throw layoutErr
+		}
+	}
+
 	context.subscriptions.push(
 		vscode.commands.registerCommand("cline-studio.applyStudioLayout", async (showExplorerAndEditor?: boolean) => {
 			const show =
@@ -230,7 +242,7 @@ export async function activate(context: vscode.ExtensionContext) {
 				await vscode.commands.executeCommand("workbench.action.closeAuxiliaryBar")
 				if (show) {
 					await vscode.commands.executeCommand("workbench.view.explorer")
-					await vscode.commands.executeCommand("workbench.action.setEditorLayout", {
+					await applyStudioEditorLayout({
 						orientation: 0,
 						groups: [{ size: 0.45 }, { size: 0.55 }],
 					})
@@ -251,7 +263,7 @@ export async function activate(context: vscode.ExtensionContext) {
 					}
 					await vscode.commands.executeCommand("workbench.action.unlockEditorGroup")
 					await vscode.commands.executeCommand("workbench.action.closeEditorsInOtherGroups")
-					await vscode.commands.executeCommand("workbench.action.setEditorLayout", {
+					await applyStudioEditorLayout({
 						orientation: 0,
 						groups: [{ size: 1 }],
 					})
@@ -300,7 +312,7 @@ export async function activate(context: vscode.ExtensionContext) {
 	// globalThis so the harness can deliver simulated OAuth callbacks via
 	// `ext.evaluate`. Gated on CLINE_CAPTURE_BROWSER so it never ships in prod.
 	if (process.env.CLINE_CAPTURE_BROWSER === "1" || process.env.CLINE_CAPTURE_BROWSER === "true") {
-		; (globalThis as Record<string, unknown>).__clineHandleUri = (url: string) => SharedUriHandler.handleUri(url)
+		;(globalThis as Record<string, unknown>).__clineHandleUri = (url: string) => SharedUriHandler.handleUri(url)
 	}
 
 	// Register size testing commands in development mode
@@ -389,7 +401,10 @@ export async function activate(context: vscode.ExtensionContext) {
 					actions.push(addAction)
 
 					// Explain with Cline Studio (Always available)
-					const explainAction = new vscode.CodeAction("Explain with Cline Studio", vscode.CodeActionKind.RefactorExtract) // Using a refactor kind
+					const explainAction = new vscode.CodeAction(
+						"Explain with Cline Studio",
+						vscode.CodeActionKind.RefactorExtract,
+					) // Using a refactor kind
 					explainAction.command = {
 						command: commands.ExplainCode,
 						title: "Explain with Cline Studio",
@@ -397,7 +412,10 @@ export async function activate(context: vscode.ExtensionContext) {
 					actions.push(explainAction)
 
 					// Improve with Cline Studio (Always available)
-					const improveAction = new vscode.CodeAction("Improve with Cline Studio", vscode.CodeActionKind.RefactorRewrite) // Using a refactor kind
+					const improveAction = new vscode.CodeAction(
+						"Improve with Cline Studio",
+						vscode.CodeActionKind.RefactorRewrite,
+					) // Using a refactor kind
 					improveAction.command = {
 						command: commands.ImproveCode,
 						title: "Improve with Cline Studio",
@@ -591,7 +609,10 @@ ${ctx.cellJson || "{}"}
 	// Register the openWalkthrough command handler
 	context.subscriptions.push(
 		vscode.commands.registerCommand(commands.Walkthrough, async () => {
-			await vscode.commands.executeCommand("workbench.action.openWalkthrough", `${context.extension.id}#ClineStudioWalkthrough`)
+			await vscode.commands.executeCommand(
+				"workbench.action.openWalkthrough",
+				`${context.extension.id}#ClineStudioWalkthrough`,
+			)
 			telemetryService.captureButtonClick("command_openWalkthrough")
 		}),
 	)
@@ -719,7 +740,7 @@ function setupHostProvider(context: ExtensionContext) {
 		createEditPreview,
 		createCommentReview,
 		vscodeHostBridgeClient,
-		() => { }, // No-op logger, logging is handled via HostProvider.env.debugLog
+		() => {}, // No-op logger, logging is handled via HostProvider.env.debugLog
 		getCallbackUrl,
 		getBinaryLocation,
 		context.extensionUri.fsPath,

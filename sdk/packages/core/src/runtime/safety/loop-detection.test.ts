@@ -4,6 +4,23 @@ import {
 	normalizedToolCallSignature,
 } from "./loop-detection";
 
+describe("LoopDetectionTracker continuous soft-threshold enforcement", () => {
+	it("continues returning soft blocks for every call >= softThreshold until hardThreshold aborts", () => {
+		const tracker = new LoopDetectionTracker({
+			softThreshold: 3,
+			hardThreshold: 5,
+		});
+
+		expect(tracker.inspect({ name: "read_files", input: { path: ".git" } }).kind).toBe("ok");
+		expect(tracker.inspect({ name: "read_files", input: { path: ".git" } }).kind).toBe("ok");
+		// Calls 3 and 4 stay soft-blocked continuously rather than leaking call #4 as "ok"
+		expect(tracker.inspect({ name: "read_files", input: { path: ".git" } }).kind).toBe("soft");
+		expect(tracker.inspect({ name: "read_files", input: { path: ".git" } }).kind).toBe("soft");
+		// Call 5 hits hardThreshold
+		expect(tracker.inspect({ name: "read_files", input: { path: ".git" } }).kind).toBe("hard");
+	});
+});
+
 describe("LoopDetectionTracker web research guards", () => {
 	it("normalizes fetch_web_content by URL ignoring prompt variations and stops interleaved refetches", () => {
 		const sig1 = normalizedToolCallSignature("fetch_web_content", {
