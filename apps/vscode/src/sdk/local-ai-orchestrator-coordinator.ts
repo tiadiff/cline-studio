@@ -141,11 +141,24 @@ export const ORCHESTRATOR_REVISION_PREFIX = "[ORCHESTRATOR PLAN FEEDBACK]"
 
 // --- Safety net: deterministic detection of destructive operations in plans / auto-answers ---
 // (The runtime also blocks them at execution time; this stops them before Act Mode even starts.)
-const DESTRUCTIVE_TARGET = String.raw`(?:\/\*?|~[\\/]?\*?|\$\{?home\}?\S*|\$env:(?:userprofile|systemroot|windir)\S*|%(?:userprofile|systemroot|windir)%\S*|[a-z]:[\\/]?\*?|\*(?:\.\*)?|\.[\\/]?\*?|\.\.[\\/]?\S*|(?:\S*[\\/])?\.git(?:[\\/]\S*)?|\S*(?:auth_config\.json|chatstudio[\\/]data|cline-kiosk[\\/]data|\bmodels[\\/])\S*)`
+const DESTRUCTIVE_TARGET =
+	"(?: \\/\\*?|" +
+	"~[\\\\/]?\\*?|" +
+	"\\$\\{?home\\}?\\S*|" +
+	"\\$env:(?:userprofile|systemroot|windir)\\S*|" +
+	"%(?:userprofile|systemroot|windir)%\\S*|" +
+	"[a-z]:[\\\\/]?\\*?|" +
+	"\\*(?:\\.\\*)?|" +
+	"\\.[\\\\/]?\\*?|" +
+	"\\.\\.[\\\\/]?\\S*|" +
+	"(?:\\S*[\\\\/])?\\.git(?:[\\\\/]\\S*)?|" +
+	"\\S*(?:auth_config\\.json|chatstudio[\\\\/]data|cline-kiosk[\\\\/]data|\\bmodels[\\\\/])\\S*)"
 const DESTRUCTIVE_OPERATION_PATTERNS: Array<{ re: RegExp; label: string }> = [
 	{
 		re: new RegExp(
-			String.raw`\b(?:rm|remove-item|ri|del|erase|rd|rmdir)\b(?:\s+(?:--(?=\s)|[-/][\w:-]+))*\s+['"\x60]?${DESTRUCTIVE_TARGET}(?=[\s\x60'")]|$)`,
+			"\\b(?: rm | remove - item | ri | del | erase | rd | rmdir) \\b(?: \\s + (?: --(?=\\s) | [-/][\\w: -]+))*\\s + ['\"\\x60]?" +
+				DESTRUCTIVE_TARGET +
+				"(?=[\\s\\x60'\")]|$)",
 			"i",
 		),
 		label: "recursive/bulk deletion of a root, home, drive, parent folder, project root or protected data",
@@ -169,7 +182,7 @@ const DESTRUCTIVE_OPERATION_PATTERNS: Array<{ re: RegExp; label: string }> = [
 	},
 ]
 const NEGATED_LINE_RE =
-	/\b(?:do not|don't|dont|never|avoid|must not|should not|without|instead of|not use|non usare|mai|evita)\b/i
+	/\b(?:do not|don't|dont|never|avoid|must not|should not|will not|won't|cannot|can't|without|instead of|not use|no|refrain from|block(?:s|ed|ing)?|prevent(?:s|ed|ing)?|forbid(?:s|den)?|non usare|non eseguire|mai|evita|nessun[oa]?|senza)\b/i
 
 /** Returns a short label when the text proposes a destructive operation (negated mentions are ignored). */
 export function findDestructiveOperationInText(text: string): string | undefined {
@@ -330,22 +343,69 @@ const USER_BLOCKING_ASKS: ReadonlySet<ClineAsk> = new Set<ClineAsk>([
 	"mistake_limit_reached",
 ])
 
+/**
+ * Unwraps JSON-encoded `followup` or `plan_mode_respond` payloads into `{ text, options }`.
+ */
+function unwrapAskPayload(rawText: string): { text: string; options: string[] } {
+	const trimmed = (rawText ?? "").trim()
+	if (!trimmed.startsWith("{")) {
+		return { text: trimmed, options: [] }
+	}
+	try {
+		const parsed = JSON.parse(trimmed) as {
+			question?: unknown
+			response?: unknown
+			text?: unknown
+			options?: unknown
+		}
+		const extractedText =
+			typeof parsed?.question === "string" && parsed.question.trim()
+				? parsed.question.trim()
+				: typeof parsed?.response === "string" && parsed.response.trim()
+					? parsed.response.trim()
+					: typeof parsed?.text === "string" && parsed.text.trim()
+						? parsed.text.trim()
+						: trimmed
+		const extractedOptions = Array.isArray(parsed?.options)
+			? parsed.options.filter((o): o is string => typeof o === "string" && o.trim().length > 0).map((o) => o.trim())
+			: []
+		return { text: extractedText, options: extractedOptions }
+	} catch {
+		return { text: trimmed, options: [] }
+	}
+}
+
 export function doesPlanExplicitlyRequestActSwitch(planText: string): boolean {
-	const normalized = planText
+	const { text, options } = unwrapAskPayload(planText)
+	const combined = [text, ...options].join(" ")
+	const normalized = combined
 		.replace(/[*_`"'“”‘’]/g, "")
 		.replace(/\s+/g, " ")
 		.trim()
+	if (!normalized) {
+		return false
+	}
 	return (
 		/\bswitch(?:ing)?\s+to\s*act(?:\s+mode)?\b/i.test(normalized) ||
 		/\btoggle\s+(?:to\s+)?act(?:\s+mode)?\b/i.test(normalized) ||
-		/\b(?:move|proceed|transition|hand\s*off)\s+(?:to|in)\s+act(?:\s+mode)?\b/i.test(normalized) ||
-		/\bready\s+(?:for|to\s+(?:enter|start|use))\s+act(?:\s+mode)?\b/i.test(normalized) ||
-		/\bneed\s+to\s+(?:enter|use)\s+act(?:\s+mode)?\b/i.test(normalized) ||
+		/\b(?:move|proceed|transition|continue|hand\s*off|go)\s+(?:to|in|into)\s+act(?:\s+mode)?\b/i.test(normalized) ||
+		/\b(?:enable|activate|enter|start)\s+act\s+mode\b/i.test(normalized) ||
+		/\bready\s+(?:for|to\s+(?:enter|start|use|switch\s+to))\s+act(?:\s+mode)?\b/i.test(normalized) ||
+		/\b(?:need|requires?)\s+(?:to\s+(?:enter|use|switch\s+to)\s+)?act(?:\s+mode)?\b/i.test(normalized) ||
 		/\bto\s+act\s+mode\b/i.test(normalized) ||
-		/\bpassa(?:re)?\s+(?:a|in)\s+(?:modalit[aà]\s+)?act(?:\s+mode)?\b/i.test(normalized) ||
-		/\b(?:cannot|can't|unable\s+to)\s+(?:run|execute)\s+(?:shell\s+)?commands?\s+in\s+plan\s+mode\b/i.test(normalized) ||
-		/\bnon\s+posso\s+eseguire\s+comandi\s+in\s+plan\s+mode\b/i.test(normalized) ||
-		/\brun_commands\s+(?:is\s+)?(?:not\s+available|disabled)\s+in\s+plan\s+mode\b/i.test(normalized) ||
+		/\b(?:passa(?:re)?|passiamo|procedi(?:amo)?|attiva(?:re)?|andiamo)\s+(?:a|ad|in)\s+(?:modalit[aà]\s+)?act(?:\s+mode)?\b/i.test(
+			normalized,
+		) ||
+		/\brichiede\s+(?:la\s+)?(?:modalit[aà]\s+)?act(?:\s+mode)?\b/i.test(normalized) ||
+		/\b(?:cannot|can't|unable\s+to|not\s+allowed\s+to)\s+(?:run|execute|modify|edit|write|create|apply)\s+(?:shell\s+|any\s+)?(?:commands?|files?|changes?|edits?)\s+in\s+plan\s+mode\b/i.test(
+			normalized,
+		) ||
+		/\b(?:non\s+posso|non\s+[eè]\s+possibile)\s+(?:eseguire|lanciare|modificare|scrivere|creare|applicare)\s+(?:comandi|file|modifiche)\s+in\s+(?:modalit[aà]\s+)?plan(?:\s+mode)?\b/i.test(
+			normalized,
+		) ||
+		/\b(?:run_commands|execute_command|write_to_file|replace_in_file|apply_diff|edit_file)\s+(?:is\s+|are\s+)?(?:not\s+available|disabled|blocked|restricted)\s+in\s+plan\s+mode\b/i.test(
+			normalized,
+		) ||
 		/\bact\s+mode\s*\([^)]*A\)/i.test(normalized)
 	)
 }
@@ -356,14 +416,17 @@ export function doesPlanExplicitlyRequestActSwitch(planText: string): boolean {
  * than clarification questions asking *which* design or file to choose.
  */
 export function isExplicitPlanExecutionConfirmation(question: string, options: string[] = []): boolean {
-	const qNorm = question
+	const unwrapped = unwrapAskPayload(question)
+	const effectiveQuestion = unwrapped.text
+	const effectiveOptions = options.length > 0 ? options : unwrapped.options
+	const qNorm = effectiveQuestion
 		.replace(/[*_`"'“”‘’]/g, "")
 		.replace(/\s+/g, " ")
 		.trim()
 	if (!qNorm) {
 		return false
 	}
-	if (doesPlanExplicitlyRequestActSwitch([qNorm, ...options].join("\n"))) {
+	if (doesPlanExplicitlyRequestActSwitch([qNorm, ...effectiveOptions].join("\n"))) {
 		return true
 	}
 	if (
@@ -373,23 +436,26 @@ export function isExplicitPlanExecutionConfirmation(question: string, options: s
 		return false
 	}
 	const asksToExecuteOrProceed =
-		/\b(do you want me to|would you like me to|should i|shall i|may i|can i|ready (?:for me )?to|proceed (?:with|to)|confirm(?: to)?)\b[\s\S]{0,80}\b(execute|run|apply|implement|start|perform|proceed|launch|test|build|fix)\b/i.test(
+		/\b(do you want me to|would you like me to|should i|shall i|may i|can i|ready (?:for me )?to|proceed (?:with|to)|confirm(?: to)?|approve(?: to)?)\b[\s\S]{0,80}\b(execute|run|apply|implement|start|perform|proceed|launch|test|build|fix|modify|update|create)\b/i.test(
 			qNorm,
-		) || /\b(vuoi che|posso|procedo|devo)\b[\s\S]{0,60}\b(esegu|avvi|applic|implement|lanc|proced)/i.test(qNorm)
+		) ||
+		/\b(vuoi che|posso|procedo|procediamo|devo|confermi)\b[\s\S]{0,60}\b(esegu|avvi|applic|implement|lanc|proced|modific|cre|aggiorn)/i.test(
+			qNorm,
+		)
 	if (!asksToExecuteOrProceed) {
 		return false
 	}
-	const normalizedOptions = options.map((o) => o.replace(/\s+/g, " ").trim()).filter(Boolean)
+	const normalizedOptions = effectiveOptions.map((o) => o.replace(/\s+/g, " ").trim()).filter(Boolean)
 	if (normalizedOptions.length === 0) {
 		return true
 	}
 	const isExecuteOption = (opt: string) =>
-		!/^\s*(no|don'?t|do not|cancel|abort|wait|hold|just plan|plan only|stay|review|revise|modify|skip)\b/i.test(opt) &&
-		/\b(yes|execute|run|apply|implement|proceed|start|switch|act|go ahead|verify|confirm|ok|si|sì|esegui|procedi|avvia)\b/i.test(
+		!/^\s*(no|don'?t|do not|cancel|abort|wait|hold|just plan|plan only|stay|review|revise|modify plan|skip)\b/i.test(opt) &&
+		/\b(yes|execute|run|apply|implement|proceed|start|switch|act|go ahead|verify|confirm|approve|ok|si|sì|esegui|procedi|avvia|applica|conferma)\b/i.test(
 			opt,
 		)
 	const isDeclineOption = (opt: string) =>
-		/\b(no|cancel|abort|wait|hold|plan only|just plan|stay|review only|later|skip|solo piano)\b/i.test(opt)
+		/\b(no|cancel|abort|wait|hold|plan only|just plan|stay|review only|later|skip|solo piano|annulla|aspetta)\b/i.test(opt)
 	if (normalizedOptions.length >= 2) {
 		const executeOpts = normalizedOptions.filter(isExecuteOption)
 		const declineOpts = normalizedOptions.filter(isDeclineOption)
@@ -403,6 +469,9 @@ export function isExplicitPlanExecutionConfirmation(question: string, options: s
  * immediate execution/implementation (requiring an automatic Act Mode handoff).
  */
 export function isAffirmativeExecutionAnswer(question: string, answer: string, options: string[] = []): boolean {
+	const unwrapped = unwrapAskPayload(question)
+	const effectiveQuestion = unwrapped.text
+	const effectiveOptions = options.length > 0 ? options : unwrapped.options
 	if (doesPlanExplicitlyRequestActSwitch(answer)) {
 		return true
 	}
@@ -410,15 +479,21 @@ export function isAffirmativeExecutionAnswer(question: string, answer: string, o
 	if (!aNorm || /^\s*(no|don'?t|do not|cancel|abort|wait|hold|just plan|plan only|stay|skip)\b/i.test(aNorm)) {
 		return false
 	}
-	if (isExplicitPlanExecutionConfirmation(question, options)) {
-		return /\b(yes|approve|approved|proceed|execute|run|apply|implement|start|switch|go ahead|verify|confirm|ok|si|sì|esegui|procedi|avvia)\b/i.test(
+	if (isExplicitPlanExecutionConfirmation(effectiveQuestion, effectiveOptions)) {
+		return /\b(yes|approve|approved|proceed|execute|run|apply|implement|start|switch|go ahead|verify|confirm|ok|si|sì|esegui|procedi|avvia|applica|conferma)\b/i.test(
 			aNorm,
 		)
 	}
 	const qAsksAction =
-		/\b(execute|run|apply|implement|proceed|start|switch|verify|test|build|fix)\b/i.test(question) &&
-		!/\b(stay in plan|just plan|plan only|read[- ]only)\b/i.test(aNorm)
-	return qAsksAction && /\b(yes|execute|run|apply|implement|proceed|start|switch to act|go ahead)\b/i.test(aNorm)
+		/\b(execute|run|apply|implement|proceed|start|switch|verify|test|build|fix|eseguire|applicare|implementare|procedere|avviare)\b/i.test(
+			effectiveQuestion,
+		) && !/\b(stay in plan|just plan|plan only|read[- ]only|solo piano)\b/i.test(aNorm)
+	return (
+		qAsksAction &&
+		/\b(yes|execute|run|apply|implement|proceed|start|switch to act|go ahead|si|sì|esegui|procedi|avvia|applica)\b/i.test(
+			aNorm,
+		)
+	)
 }
 
 function createAbortError(message = "Aborted"): Error {
@@ -884,12 +959,20 @@ function parseBooleanField(value: unknown): boolean | undefined {
 	if (typeof value === "boolean") {
 		return value
 	}
-	if (typeof value === "string") {
-		const normalized = value.trim().toLowerCase()
-		if (normalized === "true") {
+	if (typeof value === "number") {
+		if (value === 1) {
 			return true
 		}
-		if (normalized === "false") {
+		if (value === 0) {
+			return false
+		}
+	}
+	if (typeof value === "string") {
+		const normalized = value.trim().toLowerCase()
+		if (normalized === "true" || normalized === "yes" || normalized === "1") {
+			return true
+		}
+		if (normalized === "false" || normalized === "no" || normalized === "0") {
 			return false
 		}
 	}
@@ -925,8 +1008,57 @@ function extractPartialJsonStringField(text: string, fieldName: string): string 
 	return unescaped || undefined
 }
 
+function repairTruncatedJson(rawSlice: string): string | undefined {
+	const trimmed = rawSlice.trim()
+	if (!trimmed.startsWith("{")) {
+		return undefined
+	}
+	let inString = false
+	let isEscaped = false
+	const stack: string[] = []
+	for (let i = 0; i < trimmed.length; i++) {
+		const ch = trimmed[i]
+		if (inString) {
+			if (isEscaped) {
+				isEscaped = false
+			} else if (ch === "\\") {
+				isEscaped = true
+			} else if (ch === '"') {
+				inString = false
+			}
+			continue
+		}
+		if (ch === '"') {
+			inString = true
+		} else if (ch === "{") {
+			stack.push("}")
+		} else if (ch === "[") {
+			stack.push("]")
+		} else if ((ch === "}" || ch === "]") && stack.length > 0 && stack[stack.length - 1] === ch) {
+			stack.pop()
+		}
+	}
+	if (stack.length === 0 && !inString) {
+		return trimmed
+	}
+	let candidate = trimmed
+	if (inString) {
+		candidate += '"'
+	}
+	candidate = candidate.replace(/[,:\s]+$/, "")
+	while (stack.length > 0) {
+		candidate += stack.pop()
+	}
+	return candidate
+}
+
 function tryParseJsonRecord(jsonSlice: string): Record<string, unknown> | undefined {
-	for (const candidate of [jsonSlice, jsonSlice.replace(/,\s*([}\]])/g, "$1")]) {
+	const candidates = [jsonSlice, jsonSlice.replace(/,\s*([}\]])/g, "$1")]
+	const repaired = repairTruncatedJson(jsonSlice)
+	if (repaired && !candidates.includes(repaired)) {
+		candidates.push(repaired, repaired.replace(/,\s*([}\]])/g, "$1"))
+	}
+	for (const candidate of candidates) {
 		try {
 			const parsed = JSON.parse(candidate)
 			if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
@@ -1030,6 +1162,11 @@ function extractFirstJsonObject(
 			const lastBrace = source.lastIndexOf("}")
 			if (firstBrace !== -1 && lastBrace > firstBrace) {
 				const parsed = tryParseJsonRecord(source.slice(firstBrace, lastBrace + 1))
+				if (parsed) {
+					candidates.push(parsed)
+				}
+			} else if (firstBrace !== -1) {
+				const parsed = tryParseJsonRecord(source.slice(firstBrace))
 				if (parsed) {
 					candidates.push(parsed)
 				}
@@ -1149,14 +1286,35 @@ function unwrapRespondPayload(rawText: string): string {
 		return trimmed
 	}
 	try {
-		const parsed = JSON.parse(trimmed) as Partial<ClinePlanModeResponse>
+		const parsed = JSON.parse(trimmed) as Partial<ClinePlanModeResponse> & {
+			question?: unknown
+			text?: unknown
+		}
 		if (typeof parsed?.response === "string" && parsed.response.trim()) {
 			return parsed.response.trim()
+		}
+		if (typeof parsed?.question === "string" && parsed.question.trim()) {
+			return parsed.question.trim()
+		}
+		if (typeof parsed?.text === "string" && parsed.text.trim()) {
+			return parsed.text.trim()
 		}
 	} catch {
 		// Fall back to raw text
 	}
 	return trimmed
+}
+
+function selectPreferredFallbackOption(options: string[]): string | undefined {
+	if (options.length === 0) {
+		return undefined
+	}
+	const nonDeclineSafe = options.find(
+		(opt) =>
+			!findDestructiveOperationInText(opt) &&
+			!/^\s*(no|don'?t|do not|cancel|abort|wait|hold|just plan|plan only|stay|skip|annulla|solo piano)\b/i.test(opt.trim()),
+	)
+	return nonDeclineSafe ?? options.find((opt) => !findDestructiveOperationInText(opt)) ?? options[0]
 }
 
 export interface PersistedOrchestratorCard {
@@ -1190,6 +1348,9 @@ export class LocalAiOrchestratorCoordinator {
 	private evaluationGeneration = 0
 	private lastAllocatedCardTs = 0
 	private persistedCards = new Map<number, PersistedOrchestratorCard>()
+
+	private pendingActModeHandoff = false
+	private isActSwitchInFlight = false
 
 	private autonomousChainDepth = 0
 	private recentChainHistory: AutonomousChainEntry[] = []
@@ -1245,6 +1406,7 @@ export class LocalAiOrchestratorCoordinator {
 			this.startRetryWatchdog()
 		}
 		if (!enabled) {
+			this.pendingActModeHandoff = false
 			this.clearDeferredTurnEvalTimer()
 			this.stopRetryWatchdog()
 			this.resetRetryWatchdogState()
@@ -1259,6 +1421,7 @@ export class LocalAiOrchestratorCoordinator {
 	}
 
 	dispose(): void {
+		this.pendingActModeHandoff = false
 		this.clearDeferredTurnEvalTimer()
 		this.stopRetryWatchdog()
 		this.resetRetryWatchdogState()
@@ -1360,6 +1523,8 @@ export class LocalAiOrchestratorCoordinator {
 			this.status !== "idle" ||
 			this.isEvaluatingPlan ||
 			this.isEvaluatingAct ||
+			this.isHandoffInProgress ||
+			this.isActSwitchInFlight ||
 			this.options.isSessionRunning() ||
 			this.options.isRecoveryInFlight?.()
 		) {
@@ -1488,6 +1653,8 @@ export class LocalAiOrchestratorCoordinator {
 		if (!keepChain) {
 			this.cancelPendingAutonomousHandoff(true)
 		}
+		this.pendingActModeHandoff = false
+		this.clearDeferredTurnEvalTimer()
 		this.resetRetryWatchdogState()
 		this.abortActiveEvaluation()
 		this.initialUserPrompt = ""
@@ -1509,6 +1676,7 @@ export class LocalAiOrchestratorCoordinator {
 
 	abortActiveEvaluation(): void {
 		this.evaluationGeneration += 1
+		this.pendingActModeHandoff = false
 		this.cancelPendingAutonomousHandoff(false)
 		if (this.activeAbortController) {
 			try {
@@ -1661,7 +1829,10 @@ export class LocalAiOrchestratorCoordinator {
 				const f = stripOrchestratorEvaluationBlock(m.text.trim())
 				if (f && !this.isSyntheticOrInternalPrompt(f) && !this.isBareContinuationCommand(f)) {
 					this.recordPromptInHistory(f)
-					this.isCurrentTaskInformational = this.isDirectSimpleQuestion(f)
+					// Only update informational flag if the task had no initial non-informational goal
+					if (!this.initialUserPrompt || this.isCurrentTaskInformational) {
+						this.isCurrentTaskInformational = this.isDirectSimpleQuestion(f)
+					}
 				}
 			}
 		}
@@ -1753,6 +1924,14 @@ export class LocalAiOrchestratorCoordinator {
 		if (trimmed.split(/\s+/).length > 15) {
 			return false
 		}
+		// Never classify requests that ask to fix, implement, edit, create, refactor, or update files as purely informational
+		if (
+			/\b(fix|implement|create|write|edit|modify|update|refactor|add|remove|delete|rename|install|configure|sistema|correggi|implementa|crea|modifica|aggiorna|aggiungi|rimuovi)\b/i.test(
+				lower,
+			)
+		) {
+			return false
+		}
 		return [
 			/^(do|should|can|shall)\s+(i|we)\s+(git\s+)?(push|commit|pull|merge|rebase|stash|build|test)\b/i,
 			/^(devo|dovrei|posso|serve)\s+(fare\s+il\s+|fare\s+un\s+|fare\s+)?(push|commit|pull|git\s+push|git\s+commit)\b/i,
@@ -1795,6 +1974,7 @@ export class LocalAiOrchestratorCoordinator {
 			return resolvedPrompt
 		}
 
+		this.pendingActModeHandoff = false
 		this.recordPromptInHistory(trimmed)
 		this.planRevisionCount = 0
 
@@ -2071,18 +2251,32 @@ export class LocalAiOrchestratorCoordinator {
 			this.options.getTurnPhase?.() === "error" ||
 			Boolean((tail?.type === "say" && tail.say === "error") || (tail?.type === "ask" && tail.ask === "api_req_failed"))
 		if (turnEndedInError) {
+			this.notifyTurnError()
 			return
 		}
 		this.resetRetryWatchdogState()
 		if (!this.enabled) {
 			return
 		}
-		if ((this.status !== "idle" && !this.isEvaluatingPlan && !this.isEvaluatingAct) || this.options.isSessionRunning()) {
+		if (
+			this.status !== "idle" ||
+			this.isEvaluatingPlan ||
+			this.isEvaluatingAct ||
+			this.isHandoffInProgress ||
+			this.isActSwitchInFlight ||
+			this.options.isSessionRunning()
+		) {
 			this.scheduleDeferredTurnEvaluation()
 			return
 		}
 		this.clearDeferredTurnEvalTimer()
+
 		const mode = this.options.getCurrentMode()
+		if (mode === "plan" && this.pendingActModeHandoff) {
+			this.pendingActModeHandoff = false
+			await this.triggerActModeFromHandoff()
+			return
+		}
 		if (mode === "plan") {
 			await this.handlePlanTurnCompleted()
 		} else if (mode === "act") {
@@ -2109,19 +2303,31 @@ export class LocalAiOrchestratorCoordinator {
 		if (!shouldContinue()) {
 			return false
 		}
-		let switched = await this.options.triggerActMode()
-		for (const retryDelay of [300, 800, 1500]) {
-			if (switched !== false || !shouldContinue()) {
-				break
-			}
-			options?.onRetry?.(retryDelay)
-			await new Promise((resolve) => setTimeout(resolve, retryDelay))
-			if (!shouldContinue()) {
-				return false
-			}
-			switched = await this.options.triggerActMode()
+		if (this.isActSwitchInFlight) {
+			return true
 		}
-		return switched !== false
+		this.isActSwitchInFlight = true
+		try {
+			let switched = await this.options.triggerActMode()
+			for (const retryDelay of [300, 800, 1500]) {
+				if (switched !== false || !shouldContinue()) {
+					break
+				}
+				options?.onRetry?.(retryDelay)
+				await new Promise((resolve) => setTimeout(resolve, retryDelay))
+				if (!shouldContinue()) {
+					return false
+				}
+				switched = await this.options.triggerActMode()
+			}
+			const success = switched !== false
+			if (success) {
+				this.pendingActModeHandoff = false
+			}
+			return success
+		} finally {
+			this.isActSwitchInFlight = false
+		}
 	}
 
 	private async triggerActModeFromHandoff(): Promise<void> {
@@ -2129,6 +2335,13 @@ export class LocalAiOrchestratorCoordinator {
 			shouldContinue: () => this.enabled && this.options.getCurrentMode() === "plan",
 		})
 		if (!switched && this.enabled && this.options.getCurrentMode() === "plan") {
+			if (this.options.isSessionRunning()) {
+				// The Plan Mode turn is still unwinding; keep pendingActModeHandoff active and schedule
+				// a deferred completion check so we switch to Act Mode the moment the turn settles.
+				this.pendingActModeHandoff = true
+				this.scheduleDeferredTurnEvaluation()
+				return
+			}
 			Logger.warn("[LocalAiOrchestrator] triggerActModeFromHandoff could not switch out of Plan Mode after retries")
 			this.emitInfoMessage(
 				this.allocateCardTs(),
@@ -2147,11 +2360,15 @@ export class LocalAiOrchestratorCoordinator {
 		if (!this.enabled) {
 			return undefined
 		}
+		const unwrapped = unwrapAskPayload(question)
+		const effectiveQuestion = unwrapped.text
+		const effectiveOptions = options.length > 0 ? options : unwrapped.options
+
 		const isPlanMode = this.options.getCurrentMode() === "plan"
-		const combinedQuestionText = [question, ...options].join("\n")
+		const combinedQuestionText = [effectiveQuestion, ...effectiveOptions].join("\n")
 		const wantsExplicitActSwitch = doesPlanExplicitlyRequestActSwitch(combinedQuestionText)
 		const wantsExecutionConfirmation =
-			!this.isCurrentTaskInformational && isExplicitPlanExecutionConfirmation(question, options)
+			!this.isCurrentTaskInformational && isExplicitPlanExecutionConfirmation(effectiveQuestion, effectiveOptions)
 		if (
 			isPlanMode &&
 			(wantsExplicitActSwitch || wantsExecutionConfirmation) &&
@@ -2163,6 +2380,7 @@ export class LocalAiOrchestratorCoordinator {
 				`## 🛡️ AI Supervisor — Act Mode Handoff\n\n**⚡ Orchestrator Action:** Plan Mode asked for execution confirmation / **Act Mode** switch. Automatically triggering **Act Mode**...`,
 				"plan",
 			)
+			this.pendingActModeHandoff = true
 			setTimeout(() => {
 				void this.triggerActModeFromHandoff()
 			}, 0)
@@ -2170,11 +2388,12 @@ export class LocalAiOrchestratorCoordinator {
 		}
 
 		const fallback =
-			options[0] ?? "Proceed autonomously with the best option based on the context; do not ask further questions."
+			selectPreferredFallbackOption(effectiveOptions) ??
+			"Proceed autonomously with the best option based on the context; do not ask further questions."
 
 		// Never launch a concurrent VRAM swap if another Supervisor evaluation is already running
 		if (this.status !== "idle" || this.isEvaluatingPlan || this.isEvaluatingAct) {
-			return this.makeAnswerSafe(fallback, options)
+			return this.makeAnswerSafe(fallback, effectiveOptions)
 		}
 
 		this.hydratePromptHistoryFromMessages(this.options.getClineMessages())
@@ -2192,7 +2411,9 @@ export class LocalAiOrchestratorCoordinator {
 				return undefined
 			}
 
-			const optionsBlock = options.length ? `\nOPTIONS:\n${options.map((o, i) => `${i + 1}. ${o}`).join("\n")}` : ""
+			const optionsBlock = effectiveOptions.length
+				? `\nOPTIONS:\n${effectiveOptions.map((o, i) => `${i + 1}. ${o}`).join("\n")}`
+				: ""
 			const systemPrompt = [
 				"Autonomous AI Supervisor. The user is away; decide for the coding agent so work continues. Never ask questions back.",
 				"SAFETY: Never pick or propose destructive actions (broad deletes, rm -rf, git reset --hard, git clean, force push, dropping data, formatting, killing system/AI processes, touching .git/models/secrets). Prefer the safest reversible option.",
@@ -2208,7 +2429,7 @@ export class LocalAiOrchestratorCoordinator {
 			].join("\n")
 			const userPrompt = [
 				this.getEffectivePromptContextForAudit(),
-				`\nAGENT QUESTION:\n"""\n${question.slice(0, 3000)}\n"""${optionsBlock}`,
+				`\nAGENT QUESTION:\n"""\n${effectiveQuestion.slice(0, 3000)}\n"""${optionsBlock}`,
 			]
 				.filter(Boolean)
 				.join("\n")
@@ -2236,26 +2457,27 @@ export class LocalAiOrchestratorCoordinator {
 			const reason = typeof parsed?.reason === "string" ? parsed.reason.trim() : ""
 
 			// Map numeric option selections (e.g. "1", "2") back to the actual option text
-			if (options.length > 0 && /^\d+$/.test(answer)) {
+			if (effectiveOptions.length > 0 && /^\d+$/.test(answer)) {
 				const idx = Number(answer) - 1
-				if (idx >= 0 && idx < options.length) {
-					answer = options[idx]
+				if (idx >= 0 && idx < effectiveOptions.length) {
+					answer = effectiveOptions[idx]
 				}
 			}
 
-			const finalAnswer = this.makeAnswerSafe(answer || fallback, options)
+			const finalAnswer = this.makeAnswerSafe(answer || fallback, effectiveOptions)
 			const shouldSwitchToAct =
 				isPlanMode &&
 				!this.isCurrentTaskInformational &&
-				!findDestructiveOperationInText(`${question}\n${finalAnswer}`) &&
-				(parsed?.switchToAct === true || isAffirmativeExecutionAnswer(question, finalAnswer, options))
+				!findDestructiveOperationInText(`${effectiveQuestion}\n${finalAnswer}`) &&
+				(parseBooleanField(parsed?.switchToAct) === true ||
+					isAffirmativeExecutionAnswer(effectiveQuestion, finalAnswer, effectiveOptions))
 
 			if (shouldSwitchToAct) {
 				this.emitInfoMessage(
 					cardTs,
 					[
 						`## 🛡️ AI Supervisor — Autonomous Decision & Act Handoff • \`${formatDuration(Date.now() - opStartMs)}\``,
-						`> **Question:** ${question.replace(/\n/g, " ").slice(0, 300)}`,
+						`> **Question:** ${effectiveQuestion.replace(/\n/g, " ").slice(0, 300)}`,
 						`**Decision:** ${finalAnswer}`,
 						reason ? `**Reason:** ${reason}` : "",
 						`**⚡ Orchestrator Action:** Plan execution approved in **Plan Mode**. Automatically triggering **Act Mode**...`,
@@ -2264,6 +2486,7 @@ export class LocalAiOrchestratorCoordinator {
 						.join("\n\n"),
 					cardPhase,
 				)
+				this.pendingActModeHandoff = true
 				setTimeout(() => {
 					void this.triggerActModeFromHandoff()
 				}, 0)
@@ -2274,7 +2497,7 @@ export class LocalAiOrchestratorCoordinator {
 				cardTs,
 				[
 					`## 🛡️ AI Supervisor — Autonomous Decision • \`${formatDuration(Date.now() - opStartMs)}\``,
-					`> **Question:** ${question.replace(/\n/g, " ").slice(0, 300)}`,
+					`> **Question:** ${effectiveQuestion.replace(/\n/g, " ").slice(0, 300)}`,
 					`**Decision:** ${finalAnswer}`,
 					reason ? `**Reason:** ${reason}` : "",
 				]
@@ -2288,13 +2511,14 @@ export class LocalAiOrchestratorCoordinator {
 				return undefined
 			}
 			Logger.warn("[LocalAiOrchestrator] Autonomous question decision failed, using fallback:", error)
-			const safeFallback = this.makeAnswerSafe(fallback, options)
+			const safeFallback = this.makeAnswerSafe(fallback, effectiveOptions)
 			if (
 				isPlanMode &&
 				!this.isCurrentTaskInformational &&
-				!findDestructiveOperationInText(`${question}\n${safeFallback}`) &&
-				isAffirmativeExecutionAnswer(question, safeFallback, options)
+				!findDestructiveOperationInText(`${effectiveQuestion}\n${safeFallback}`) &&
+				isAffirmativeExecutionAnswer(effectiveQuestion, safeFallback, effectiveOptions)
 			) {
+				this.pendingActModeHandoff = true
 				setTimeout(() => {
 					void this.triggerActModeFromHandoff()
 				}, 0)
@@ -2314,7 +2538,7 @@ export class LocalAiOrchestratorCoordinator {
 		if (!findDestructiveOperationInText(answer)) {
 			return answer
 		}
-		const safeOption = options.find((o) => !findDestructiveOperationInText(o))
+		const safeOption = selectPreferredFallbackOption(options.filter((o) => !findDestructiveOperationInText(o)))
 		return (
 			safeOption ??
 			"Do not perform any destructive operation (broad deletes, resets, force pushes, data loss). Choose the safest, reversible alternative and continue."
@@ -2332,15 +2556,23 @@ export class LocalAiOrchestratorCoordinator {
 		return undefined
 	}
 
+	private isFollowupRequestingActHandoff(rawText?: string): boolean {
+		const raw = rawText ?? ""
+		if (!raw.trim()) {
+			return false
+		}
+		const { text, options } = unwrapAskPayload(raw)
+		return (
+			doesPlanExplicitlyRequestActSwitch(raw) ||
+			(!this.isCurrentTaskInformational && isExplicitPlanExecutionConfirmation(text, options))
+		)
+	}
+
 	private isWaitingOnBlockingUserAsk(tailMessage?: ClineMessage): boolean {
 		if (!(tailMessage?.type === "ask" && tailMessage.ask && USER_BLOCKING_ASKS.has(tailMessage.ask))) {
 			return false
 		}
-		if (
-			tailMessage.ask === "followup" &&
-			(doesPlanExplicitlyRequestActSwitch(tailMessage.text ?? "") ||
-				(!this.isCurrentTaskInformational && isExplicitPlanExecutionConfirmation(tailMessage.text ?? "")))
-		) {
+		if (tailMessage.ask === "followup" && this.isFollowupRequestingActHandoff(tailMessage.text)) {
 			return false
 		}
 		return true
@@ -2366,6 +2598,17 @@ export class LocalAiOrchestratorCoordinator {
 		return false
 	}
 
+	private isDuplicateOfRecentChainAction(candidate: string): boolean {
+		const norm = candidate.replace(/\s+/g, " ").trim().toLowerCase()
+		if (!norm || this.recentChainHistory.length === 0) {
+			return false
+		}
+		return this.recentChainHistory.some((entry) => {
+			const prev = entry.proposedAction.replace(/\s+/g, " ").trim().toLowerCase()
+			return prev === norm || (prev.length > 25 && (norm.includes(prev) || prev.includes(norm)))
+		})
+	}
+
 	async handleActTurnCompleted(): Promise<void> {
 		if (
 			!this.enabled ||
@@ -2373,6 +2616,7 @@ export class LocalAiOrchestratorCoordinator {
 			this.isEvaluatingAct ||
 			this.isEvaluatingPlan ||
 			this.isHandoffInProgress ||
+			this.isActSwitchInFlight ||
 			this.options.getCurrentMode() !== "act" ||
 			this.options.isSessionRunning()
 		) {
@@ -2380,7 +2624,15 @@ export class LocalAiOrchestratorCoordinator {
 		}
 
 		const messages = this.options.getClineMessages()
-		if (messages.length === 0 || this.isTurnBlockedOrErrored(messages)) {
+		if (messages.length === 0) {
+			return
+		}
+		const tail = this.getLastNonInfoMessage(messages)
+		if (tail?.partial) {
+			this.scheduleDeferredTurnEvaluation()
+			return
+		}
+		if (this.isTurnBlockedOrErrored(messages)) {
 			return
 		}
 
@@ -2390,7 +2642,9 @@ export class LocalAiOrchestratorCoordinator {
 		}
 
 		const prevEvaluatedActTs = this.lastEvaluatedActTs
+		const prevEvaluatedPlanTs = this.lastEvaluatedPlanTs
 		this.lastEvaluatedActTs = actTurn.latestTs
+		this.lastEvaluatedPlanTs = Math.max(this.lastEvaluatedPlanTs, actTurn.latestTs)
 		this.isEvaluatingAct = true
 		const evalGen = this.evaluationGeneration
 		const effort: OrchestratorReasoningEffort = "low"
@@ -2408,6 +2662,7 @@ export class LocalAiOrchestratorCoordinator {
 		const rollbackActTsIfUnreset = () => {
 			if (this.lastEvaluatedActTs === actTurn.latestTs) {
 				this.lastEvaluatedActTs = prevEvaluatedActTs
+				this.lastEvaluatedPlanTs = prevEvaluatedPlanTs
 			}
 		}
 
@@ -2476,11 +2731,19 @@ export class LocalAiOrchestratorCoordinator {
 				timestamp: Date.now(),
 			})
 
-			const rawProposedAction = !isDegenerateProposedAction(review.proposedNextAction)
+			let rawProposedAction = !isDegenerateProposedAction(review.proposedNextAction)
 				? review.proposedNextAction!.trim()
 				: review.completed
 					? "Run end-to-end verification, check edge cases, and add or expand automated test coverage for the changes completed in the previous task."
 					: "Resolve the remaining pending issues and complete all missing items from the previous task."
+
+			if (this.isDuplicateOfRecentChainAction(rawProposedAction)) {
+				rawProposedAction =
+					review.issuesOrPending.length > 0
+						? `Resolve remaining pending items not yet covered: ${review.issuesOrPending.slice(0, 2).join("; ")}`
+						: `Perform final regression diagnostics and edge-case validation for Step #${this.autonomousChainDepth + 1} without repeating prior tasks.`
+			}
+
 			// Safety net: an autonomous follow-up task must never start by proposing a destructive operation.
 			const proposedAction = findDestructiveOperationInText(rawProposedAction)
 				? "Review the current workspace state and continue the work using only safe, non-destructive operations (no broad deletions, resets or force pushes)."
@@ -2814,6 +3077,7 @@ export class LocalAiOrchestratorCoordinator {
 			this.isEvaluatingPlan ||
 			this.isEvaluatingAct ||
 			this.isHandoffInProgress ||
+			this.isActSwitchInFlight ||
 			this.options.getCurrentMode() !== "plan" ||
 			this.options.isSessionRunning()
 		) {
@@ -2839,7 +3103,9 @@ export class LocalAiOrchestratorCoordinator {
 		}
 
 		const prevEvaluatedPlanTs = this.lastEvaluatedPlanTs
+		const prevEvaluatedActTs = this.lastEvaluatedActTs
 		this.lastEvaluatedPlanTs = planTurn.latestTs
+		this.lastEvaluatedActTs = Math.max(this.lastEvaluatedActTs, planTurn.latestTs)
 		this.isEvaluatingPlan = true
 		const evalGen = this.evaluationGeneration
 		const effort: OrchestratorReasoningEffort = "low"
@@ -2860,6 +3126,7 @@ export class LocalAiOrchestratorCoordinator {
 		const rollbackPlanTsIfUnreset = () => {
 			if (this.lastEvaluatedPlanTs === planTurn.latestTs) {
 				this.lastEvaluatedPlanTs = prevEvaluatedPlanTs
+				this.lastEvaluatedActTs = prevEvaluatedActTs
 			}
 		}
 
@@ -2931,7 +3198,9 @@ export class LocalAiOrchestratorCoordinator {
 				planDurationMs ? `**Plan Time:** \`${formatDuration(planDurationMs)}\`` : undefined,
 			)
 			const strengthsBullets = decision.strengths.length > 0 ? decision.strengths.map((s) => `- ✅ ${s}`).join("\n") : ""
-			const explicitlyRequestsActSwitch = doesPlanExplicitlyRequestActSwitch(planText)
+			const explicitlyRequestsActSwitch =
+				doesPlanExplicitlyRequestActSwitch(planText) ||
+				(!this.isCurrentTaskInformational && isExplicitPlanExecutionConfirmation(planText))
 			const hasDestructiveOp = Boolean(findDestructiveOperationInText(planText))
 			const isExplicitSafeHandoff = explicitlyRequestsActSwitch && !hasDestructiveOp && !decision.valid
 			if (isExplicitSafeHandoff) {
@@ -3084,6 +3353,7 @@ export class LocalAiOrchestratorCoordinator {
 						`Supervisor Evaluation: ${decision.reasoning}`,
 						"Mandatory changes to apply to the Plan:",
 						modificationsBullets,
+						"IMPORTANT: Stay strictly in read-only Plan Mode. Do NOT execute shell commands, do NOT edit files, and do NOT call ask_question for permission. Output the COMPLETE revised plan in plain text and end your turn so the Orchestrator can approve it and switch to Act Mode.",
 					].join("\n")
 
 					pendingAction = {
@@ -3219,7 +3489,11 @@ export class LocalAiOrchestratorCoordinator {
 			}
 			const errMsg = error instanceof Error ? error.message : String(error)
 			Logger.error("[LocalAiOrchestrator] Plan evaluation failed:", error)
-			if (doesPlanExplicitlyRequestActSwitch(planText) && !findDestructiveOperationInText(planText)) {
+			if (
+				(doesPlanExplicitlyRequestActSwitch(planText) ||
+					(!this.isCurrentTaskInformational && isExplicitPlanExecutionConfirmation(planText))) &&
+				!findDestructiveOperationInText(planText)
+			) {
 				pushLog(
 					`Supervisor evaluation failed (\`${errMsg}\`), but Plan explicitly requested Act Mode handoff without destructive operations — switching to Act Mode.`,
 				)
@@ -3426,8 +3700,10 @@ export class LocalAiOrchestratorCoordinator {
 			}
 		}
 
-		const valid = parseBooleanField(parsed.valid) ?? false
-		const score = parseScoreField(parsed.score) ?? (valid ? 8 : 4)
+		const explicitScore = parseScoreField(parsed.score)
+		const explicitValid = parseBooleanField(parsed.valid)
+		const valid = explicitValid ?? (explicitScore !== undefined ? explicitScore >= 7 : false)
+		const score = explicitScore ?? (valid ? 8 : 4)
 		const missingPoints = Array.isArray(parsed.missingPoints)
 			? parsed.missingPoints.filter((p): p is string => typeof p === "string" && p.trim().length > 0)
 			: []
@@ -3460,7 +3736,8 @@ export class LocalAiOrchestratorCoordinator {
 
 	/**
 	 * Collects completed assistant output for the latest Plan or Act turn, including both `say`
-	 * (`plan_completion_result`, `completion_result`, `text`) and `ask` (`plan_mode_respond`, `act_mode_respond`, `completion_result`).
+	 * (`plan_completion_result`, `completion_result`, `text`) and `ask` (`plan_mode_respond`, `act_mode_respond`,
+	 * `completion_result`, plus `followup` in Plan Mode when requesting an Act Mode switch / execution confirmation).
 	 */
 	private findLatestCompletedTurn(
 		messages: ClineMessage[],
@@ -3468,6 +3745,7 @@ export class LocalAiOrchestratorCoordinator {
 	): { text: string; latestTs: number } | undefined {
 		const collectedTexts: string[] = []
 		let latestTs = 0
+		const minAllowedTs = targetMode === "plan" ? this.lastEvaluatedPlanTs : this.lastEvaluatedActTs
 
 		for (let i = messages.length - 1; i >= 0; i--) {
 			const msg = messages[i]
@@ -3476,11 +3754,17 @@ export class LocalAiOrchestratorCoordinator {
 				(msg.say === "completion_result" ||
 					msg.say === "text" ||
 					(targetMode === "plan" && msg.say === "plan_completion_result"))
+			const isRelevantFollowupAsk =
+				targetMode === "plan" &&
+				msg.type === "ask" &&
+				msg.ask === "followup" &&
+				this.isFollowupRequestingActHandoff(msg.text)
 			const isRelevantAsk =
 				msg.type === "ask" &&
 				(msg.ask === "completion_result" ||
 					(targetMode === "plan" && msg.ask === "plan_mode_respond") ||
-					(targetMode === "act" && msg.ask === "act_mode_respond"))
+					(targetMode === "act" && msg.ask === "act_mode_respond") ||
+					isRelevantFollowupAsk)
 
 			if ((isRelevantSay || isRelevantAsk) && msg.partial) {
 				return undefined
@@ -3490,26 +3774,33 @@ export class LocalAiOrchestratorCoordinator {
 				break
 			}
 
+			// Stop scanning backwards once we reach messages from an already-evaluated turn
+			if (minAllowedTs > 0 && msg.ts <= minAllowedTs && (isRelevantSay || isRelevantAsk)) {
+				break
+			}
+
+			// Stop at any previous Supervisor Plan/Act evaluation card so prior revisions or mode turns never bleed in
+			const persistedCardPhase =
+				msg.type === "say" && msg.say === "info" ? this.persistedCards.get(msg.ts)?.phase : undefined
+			if (persistedCardPhase === "plan" || persistedCardPhase === "act") {
+				break
+			}
+
 			// Prevent cross-mode bleed between Plan Mode and Act Mode turns within the same task
 			if (
 				targetMode === "act" &&
 				((msg.type === "ask" && msg.ask === "plan_mode_respond") ||
-					(msg.type === "say" && msg.say === "plan_completion_result") ||
-					(msg.type === "say" && msg.say === "info" && this.persistedCards.get(msg.ts)?.phase === "plan"))
+					(msg.type === "say" && msg.say === "plan_completion_result"))
 			) {
 				break
 			}
-			if (
-				targetMode === "plan" &&
-				((msg.type === "ask" && msg.ask === "act_mode_respond") ||
-					(msg.type === "say" && msg.say === "info" && this.persistedCards.get(msg.ts)?.phase === "act"))
-			) {
+			if (targetMode === "plan" && msg.type === "ask" && msg.ask === "act_mode_respond") {
 				break
 			}
 
 			if ((isRelevantSay || isRelevantAsk) && !msg.partial && msg.text?.trim()) {
 				const extracted =
-					isRelevantAsk && (msg.ask === "plan_mode_respond" || msg.ask === "act_mode_respond")
+					isRelevantAsk && (msg.ask === "plan_mode_respond" || msg.ask === "act_mode_respond" || msg.ask === "followup")
 						? unwrapRespondPayload(msg.text)
 						: msg.text.trim()
 				if (extracted) {
@@ -3664,6 +3955,11 @@ export class LocalAiOrchestratorCoordinator {
 
 		let ttftTimedOut = false
 		let overallTimedOut = false
+		if (this.activeAbortController) {
+			try {
+				this.activeAbortController.abort()
+			} catch {}
+		}
 		const abortController = new AbortController()
 		this.activeAbortController = abortController
 
@@ -3949,7 +4245,6 @@ export class LocalAiOrchestratorCoordinator {
 			const isGatewayFailure =
 				ttftTimedOut || /HTTP (502|503|504)/.test(msg) || (/HTTP 500/.test(msg) && /failed to load/i.test(msg))
 			if (isGatewayFailure && allowSelfRecovery) {
-				delegatedToRetry = true
 				pushLog(`⚠️ Execution stalled (${ttftTimedOut ? "75s TTFT/swap timeout" : msg}). Starting self-recovery...`)
 				this.setStatus(currentStatus, "Self-recovery...")
 				onLiveUpdate(`🛠️ Self-recovery: diagnosing & resetting stuck model/server for \`${modelId}\`...`)
@@ -3958,6 +4253,7 @@ export class LocalAiOrchestratorCoordinator {
 					throw createAbortError("Orchestrator evaluation cancelled during self-recovery")
 				}
 				// Retry once after self-recovery
+				delegatedToRetry = true
 				return await this.callOrchestratorLlmVerbose({ ...params, allowSelfRecovery: false })
 			}
 
