@@ -49,4 +49,10 @@ describe("isToolAutoApproved", () => {
 		expect(policies.code_symbols).toEqual({ autoApprove: false })
 		expect(policies.fetch_web_content).toEqual({ enabled: false, autoApprove: false })
 	})
+
+	it("disables run_commands and execute_command when disableRunCommands is requested (Orchestrator Plan Mode)", () => {
+		const policies = buildToolPolicies(DEFAULT_AUTO_APPROVAL_SETTINGS, undefined, { disableRunCommands: true })
+		expect(policies.run_commands).toEqual({ enabled: false, autoApprove: false })
+		expect(policies.execute_command).toEqual({ enabled: false, autoApprove: false })
+	})
 })

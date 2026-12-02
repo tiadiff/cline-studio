@@ -249,12 +249,28 @@ export class SdkSessionLifecycle {
 
 		const autoApprovalSettings = StateManager.get().getGlobalSettingsKey("autoApprovalSettings")
 		const disableWebFetch = shouldDisableWebFetchForSession(startInput.config)
-		const toolPolicies =
-			!hostOverride && autoApprovalSettings
-				? buildToolPolicies(autoApprovalSettings, this.options.mcpHub, { disableWebFetch })
-				: !hostOverride && disableWebFetch
-					? { fetch_web_content: { enabled: false, autoApprove: false } }
-					: undefined
+		const disableRunCommands =
+			Boolean(StateManager.get().getGlobalStateKey("orchestratorEnabled")) &&
+			toSessionMode(startInput.config?.mode) === "plan"
+		let toolPolicies: Record<string, { enabled?: boolean; autoApprove?: boolean }> | undefined
+		if (!hostOverride) {
+			if (autoApprovalSettings) {
+				toolPolicies = buildToolPolicies(autoApprovalSettings, this.options.mcpHub, {
+					disableWebFetch,
+					disableRunCommands,
+				})
+			} else if (disableWebFetch || disableRunCommands) {
+				toolPolicies = {
+					...(disableWebFetch ? { fetch_web_content: { enabled: false, autoApprove: false } } : {}),
+					...(disableRunCommands
+						? {
+								run_commands: { enabled: false, autoApprove: false },
+								execute_command: { enabled: false, autoApprove: false },
+							}
+						: {}),
+				}
+			}
+		}
 
 		const sdkHost = hostOverride ?? (await this.getOrCreateSharedHost())
 		if (!shouldContinue()) {

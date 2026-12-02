@@ -13,6 +13,8 @@ import type { McpHub } from "@/services/mcp/McpHub"
 export interface BuildToolPoliciesOptions {
 	/** Omit `fetch_web_content` from tool definitions (e.g. constrained local LLM sessions). */
 	disableWebFetch?: boolean
+	/** Omit `run_commands`/`execute_command` from tool definitions (e.g. Orchestrator Plan Mode). */
+	disableRunCommands?: boolean
 }
 
 export function buildToolPolicies(
@@ -42,6 +44,10 @@ export function buildToolPolicies(
 	set(["fetch_web_content", "web_fetch", "web_search"])
 	if (options?.disableWebFetch) {
 		policies.fetch_web_content = { enabled: false, autoApprove: false }
+	}
+	if (options?.disableRunCommands) {
+		policies.run_commands = { enabled: false, autoApprove: false }
+		policies.execute_command = { enabled: false, autoApprove: false }
 	}
 
 	if (mcpHub) {

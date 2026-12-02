@@ -123,6 +123,7 @@ interface ConstrainedContextBudgets {
 	maxReadLines: number;
 	minOutdatedRewriteBytes: number;
 	staleToolResultAfterMessages: number;
+	staleSkillResultAfterMessages: number;
 }
 
 function resolveConstrainedContextBudgets(
@@ -144,6 +145,7 @@ function resolveConstrainedContextBudgets(
 		maxReadLines: isUltraTight ? 250 : 400,
 		minOutdatedRewriteBytes: 4_096,
 		staleToolResultAfterMessages: isUltraTight ? 10 : 14,
+		staleSkillResultAfterMessages: 8,
 	};
 }
 
@@ -506,6 +508,8 @@ export class SessionRuntime {
 						minOutdatedRewriteBytes: initialBudgets.minOutdatedRewriteBytes,
 						staleToolResultAfterMessages:
 							initialBudgets.staleToolResultAfterMessages,
+						staleSkillResultAfterMessages:
+							initialBudgets.staleSkillResultAfterMessages,
 					}
 				: {}),
 			...envMessageBuilderOptions,

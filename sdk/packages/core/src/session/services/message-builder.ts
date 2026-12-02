@@ -67,7 +67,10 @@ const DECAYABLE_TOOL_NAMES = new Set([
 	"fetch_web_content",
 	"web_fetch",
 	"web_search",
+	"skills",
+	"use_skill",
 ]);
+const SKILL_TOOL_NAMES = new Set(["skills", "use_skill"]);
 const DEFAULT_STALE_TOOL_RESULT_MIN_CHARS = 1_000;
 const DECAYED_TOOL_RESULT_PREVIEW_CHARS = 240;
 const OUTDATED_FILE_CONTENT = "[outdated - see the latest file content]";
@@ -119,6 +122,11 @@ export interface MessageBuilderOptions {
 	 * results older than this many messages become eligible for batched compaction alongside stale reads.
 	 */
 	staleToolResultAfterMessages?: number;
+	/**
+	 * Optional tighter decay window (in messages) specifically for `skills`/`use_skill` tool results.
+	 * Falls back to `staleToolResultAfterMessages` when omitted.
+	 */
+	staleSkillResultAfterMessages?: number;
 	/** Minimum character size before an aged tool result is eligible for decay (default 1000). */
 	staleToolResultMinChars?: number;
 }
@@ -176,6 +184,7 @@ export class MessageBuilder {
 	private readonly minOutdatedRewriteBytes: number;
 	private readonly maxReadResultChars: number;
 	private readonly staleToolResultAfterMessages: number | undefined;
+	private readonly staleSkillResultAfterMessages: number | undefined;
 	private readonly staleToolResultMinChars: number;
 	// Sticky rewrite decisions. Kept across resetIndexes because production
 	// rebuilds fresh Message objects; entries are revalidated/pruned per build.
@@ -215,6 +224,12 @@ export class MessageBuilder {
 			options.staleToolResultAfterMessages > 0
 				? Math.floor(options.staleToolResultAfterMessages)
 				: undefined;
+		this.staleSkillResultAfterMessages =
+			typeof options.staleSkillResultAfterMessages === "number" &&
+			Number.isFinite(options.staleSkillResultAfterMessages) &&
+			options.staleSkillResultAfterMessages > 0
+				? Math.floor(options.staleSkillResultAfterMessages)
+				: this.staleToolResultAfterMessages;
 		this.staleToolResultMinChars = normalizePositiveLimit(
 			options.staleToolResultMinChars,
 			DEFAULT_STALE_TOOL_RESULT_MIN_CHARS,
@@ -498,10 +513,6 @@ export class MessageBuilder {
 		const seenToolUseIds = new Set<string>();
 		const seenDecayableToolUseIds = new Set<string>();
 		let pendingBytes = 0;
-		const decayCutoffIndex =
-			this.staleToolResultAfterMessages !== undefined
-				? messages.length - 1 - this.staleToolResultAfterMessages
-				: -1;
 
 		for (let msgIndex = 0; msgIndex < messages.length; msgIndex++) {
 			const message = messages[msgIndex];
@@ -513,6 +524,10 @@ export class MessageBuilder {
 					continue;
 				}
 				const toolName = this.resolveToolName(block);
+				const decayCutoffIndex = this.getDecayCutoffIndex(
+					toolName,
+					messages.length,
+				);
 
 				if (
 					decayCutoffIndex >= 0 &&
@@ -1311,6 +1326,17 @@ export class MessageBuilder {
 
 	private isDecayableTool(toolName: string | undefined): boolean {
 		return !!toolName && DECAYABLE_TOOL_NAMES.has(toolName);
+	}
+
+	private getDecayCutoffIndex(
+		toolName: string | undefined,
+		messageCount: number,
+	): number {
+		const threshold =
+			toolName && SKILL_TOOL_NAMES.has(toolName)
+				? this.staleSkillResultAfterMessages
+				: this.staleToolResultAfterMessages;
+		return threshold !== undefined ? messageCount - 1 - threshold : -1;
 	}
 
 	private extractEditedPathsFromToolInput(

@@ -342,6 +342,10 @@ function doesPlanExplicitlyRequestActSwitch(planText: string): boolean {
 		/\bready\s+(?:for|to\s+(?:enter|start|use))\s+act(?:\s+mode)?\b/i.test(normalized) ||
 		/\bneed\s+to\s+(?:enter|use)\s+act(?:\s+mode)?\b/i.test(normalized) ||
 		/\bto\s+act\s+mode\b/i.test(normalized) ||
+		/\bpassa(?:re)?\s+(?:a|in)\s+(?:modalit[aà]\s+)?act(?:\s+mode)?\b/i.test(normalized) ||
+		/\b(?:cannot|can't|unable\s+to)\s+(?:run|execute)\s+(?:shell\s+)?commands?\s+in\s+plan\s+mode\b/i.test(normalized) ||
+		/\bnon\s+posso\s+eseguire\s+comandi\s+in\s+plan\s+mode\b/i.test(normalized) ||
+		/\brun_commands\s+(?:is\s+)?(?:not\s+available|disabled)\s+in\s+plan\s+mode\b/i.test(normalized) ||
 		/\bact\s+mode\s*\([^)]*A\)/i.test(normalized)
 	)
 }
@@ -1751,6 +1755,7 @@ export class LocalAiOrchestratorCoordinator {
 				evaluation.requirements.length > 0
 					? "Key Requirements:\n" + evaluation.requirements.map((r, idx) => `${idx + 1}. ${r}`).join("\n")
 					: "",
+				"PLAN MODE RULE: Shell execution and file edits are disabled in Plan Mode. Do NOT execute commands or apply changes now. Inspect only needed files (read-only), then output a concise numbered execution plan in plain text and end your turn so the Orchestrator can approve it and automatically switch to Act Mode.",
 				"</orchestrator_evaluation>",
 			]
 				.filter(Boolean)
@@ -1775,7 +1780,7 @@ export class LocalAiOrchestratorCoordinator {
 				"prompt",
 			)
 			this.lastPlanTurnStartedAt = Date.now()
-			return resolvedPrompt
+			return `${resolvedPrompt}\n\n<orchestrator_evaluation>\nPLAN MODE RULE: Shell execution and file edits are disabled in Plan Mode. Inspect only needed files (read-only), then output a concise numbered execution plan in plain text and end your turn so the Orchestrator can approve it and automatically switch to Act Mode.\n</orchestrator_evaluation>`
 		} finally {
 			if (this.evaluationGeneration === evalGen) {
 				this.startedAt = undefined

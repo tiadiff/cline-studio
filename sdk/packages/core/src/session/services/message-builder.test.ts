@@ -2566,4 +2566,86 @@ describe("MessageBuilder read-result cap", () => {
 		expect(oldBlock).toContain("[compacted old run_commands output");
 		expect(oldBlock.length).toBeLessThan(600);
 	});
+
+	it("decays skills tool results after staleSkillResultAfterMessages (8) independently of run_commands (14)", () => {
+		const builder = new MessageBuilder({
+			minOutdatedRewriteBytes: 1_500,
+			staleToolResultAfterMessages: 14,
+			staleSkillResultAfterMessages: 8,
+			staleToolResultMinChars: 500,
+		});
+		const skillBody = "<command-name>demo</command-name>\n" + "rule line\n".repeat(250);
+		const cmdBody = "build log line\n".repeat(250);
+		const baseMessages: Message[] = [
+			{
+				role: "assistant",
+				content: [
+					{
+						type: "tool_use",
+						id: "skill_1",
+						name: "skills",
+						input: { skill: "demo" },
+					},
+					{
+						type: "tool_use",
+						id: "cmd_1",
+						name: "run_commands",
+						input: { commands: ["echo ok"] },
+					},
+				],
+			},
+			{
+				role: "user",
+				content: [
+					{
+						type: "tool_result",
+						tool_use_id: "skill_1",
+						name: "skills",
+						content: skillBody,
+					},
+					{
+						type: "tool_result",
+						tool_use_id: "cmd_1",
+						name: "run_commands",
+						content: cmdBody,
+					},
+				],
+			},
+		];
+
+		// 7 messages after the tool_result (index 1, total 9 messages -> cutoff 9 - 1 - 8 = 0 < 1): not decayed yet
+		const beforeCutoff: Message[] = [
+			...baseMessages,
+			{ role: "assistant", content: [{ type: "text", text: "m1" }] },
+			{ role: "user", content: [{ type: "text", text: "m2" }] },
+			{ role: "assistant", content: [{ type: "text", text: "m3" }] },
+			{ role: "user", content: [{ type: "text", text: "m4" }] },
+			{ role: "assistant", content: [{ type: "text", text: "m5" }] },
+			{ role: "user", content: [{ type: "text", text: "m6" }] },
+			{ role: "assistant", content: [{ type: "text", text: "m7" }] },
+		];
+		const builtBefore = builder.buildForApi(beforeCutoff);
+		expect(JSON.stringify(builtBefore[1])).not.toContain(
+			"[compacted old skills output",
+		);
+
+		// 8 messages after the tool_result (index 1, total 10 messages -> cutoff 10 - 1 - 8 = 1 >= 1): skills decays, run_commands stays intact
+		const atCutoff: Message[] = [
+			...beforeCutoff,
+			{ role: "user", content: [{ type: "text", text: "m8" }] },
+		];
+		const builtAt = builder.buildForApi(atCutoff);
+		const resultBlocks = builtAt[1].content as Array<{
+			tool_use_id?: string;
+			content?: string;
+		}>;
+		const skillResult = resultBlocks.find((b) => b.tool_use_id === "skill_1");
+		const cmdResult = resultBlocks.find((b) => b.tool_use_id === "cmd_1");
+		expect(String(skillResult?.content)).toContain(
+			"[compacted old skills output",
+		);
+		expect(String(cmdResult?.content)).not.toContain(
+			"[compacted old run_commands output",
+		);
+	});
 });

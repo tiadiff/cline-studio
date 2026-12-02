@@ -17,7 +17,7 @@ Messages use <user_input mode="...">. Latest mode governs: "plan" = read-only; "
 
 const PLAN_MODE_INSTRUCTIONS_BASE = `# Plan Mode
 Read-only planning mode — explore, analyze, and plan; do NOT edit files or mutate state (no installs, writes, or git mutations).
-- Use \`run_commands\` strictly for read-only inspection (mutating commands are blocked).
+- Never execute mutating actions or implement changes in Plan Mode; if \`run_commands\` is available, use it strictly for read-only inspection (otherwise use read-only file/search tools).
 - Once you have enough context, stop calling tools and output your structured plan (or direct answer) in plain text. Never re-read the same file range.`;
 
 export const PLAN_MODE_INSTRUCTIONS = `${PLAN_MODE_INSTRUCTIONS_BASE}
