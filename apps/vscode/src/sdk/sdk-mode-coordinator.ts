@@ -191,7 +191,10 @@ export class SdkModeCoordinator {
 			userFiles?: string[]
 		} = {},
 	): Promise<boolean> {
-		return this.options.rebuilds.runExclusive(() => this.performRebuildSessionForMode(newMode, options))
+		return this.options.rebuilds.runExclusive(async () => {
+			await this.options.sessions.waitForSessionStarts()
+			return this.performRebuildSessionForMode(newMode, options)
+		})
 	}
 
 	private async performRebuildSessionForMode(
@@ -237,7 +240,7 @@ export class SdkModeCoordinator {
 			Logger.warn("[SdkController] Failed to post mode state before session rebuild:", error)
 		}
 
-		if (wasRunning) {
+		if (wasRunning || activeSession.isRunning) {
 			await this.cancelRunningTurnForModeChange(oldManager, oldSessionId)
 		}
 
@@ -296,8 +299,11 @@ export class SdkModeCoordinator {
 				// setting back — same reasoning as the auth guard above. When another
 				// session took over (or none is left), the superseding flow owns the
 				// mode now and the setting must not be clobbered.
-				if (this.options.sessions.getActiveSession() === activeSession) {
+				const currentActive = this.options.sessions.getActiveSession()
+				if (currentActive === activeSession) {
 					this.options.stateManager.setGlobalState("mode", previousMode)
+				} else if (currentActive?.mode) {
+					this.options.stateManager.setGlobalState("mode", currentActive.mode)
 				}
 				await this.options.postStateToWebview()
 				return false
@@ -320,7 +326,7 @@ export class SdkModeCoordinator {
 			// auto-continue send lets that send carry the notice.
 			this.recordModeSwitchNotice(startResult.sessionId, previousMode, newMode)
 			if (options.autoContinue) {
-				const userPrompt = options.userContinuationPrompt
+				const userPrompt = options.userContinuationPrompt?.trim() || undefined
 				const userImages = options.userImages
 				const userFiles = options.userFiles
 				// Mirror initTask/askResponse ordering: flip the phase and running flag
@@ -415,10 +421,14 @@ export class SdkModeCoordinator {
 			}
 		}
 
+		let lastMessageTs = 0
 		const task = this.options.getTask()
 		if (task?.messageStateHandler) {
 			const current = task.messageStateHandler.getClineMessages()
 			const finalized = this.options.messages.finalizeMessagesForSave(current)
+			if (finalized.length > 0) {
+				lastMessageTs = finalized[finalized.length - 1]!.ts
+			}
 			this.options.messages.appendMessages(finalized)
 		}
 
@@ -430,8 +440,10 @@ export class SdkModeCoordinator {
 		// or dead approval buttons (aborted while awaiting approval). When the
 		// rebuild auto-continues, onAutoContinueStarting flips the phase back to
 		// streaming before anything is sent.
+		const now = Date.now()
+		const resumeTs = now > lastMessageTs ? now : lastMessageTs + 1
 		const resumeMessage: ClineMessage = {
-			ts: Date.now(),
+			ts: resumeTs,
 			type: "ask",
 			ask: "resume_task",
 			text: "",

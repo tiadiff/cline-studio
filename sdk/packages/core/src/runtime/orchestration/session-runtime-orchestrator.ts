@@ -105,8 +105,7 @@ export class SessionRunInProgressError extends Error {
 
 	constructor(readonly agentId?: string) {
 		super(
-			`SessionRuntime.shutdown called while a run is in progress${
-				agentId ? ` (agentId=${agentId})` : ""
+			`SessionRuntime.shutdown called while a run is in progress${agentId ? ` (agentId=${agentId})` : ""
 			}`,
 		);
 		this.name = "SessionRunInProgressError";
@@ -155,8 +154,8 @@ function resolveModelContextWindow(
 ): number | undefined {
 	const providerModelInfo = (
 		config?.providerConfig as
-			| { modelInfo?: { maxInputTokens?: number; contextWindow?: number } }
-			| undefined
+		| { modelInfo?: { maxInputTokens?: number; contextWindow?: number } }
+		| undefined
 	)?.modelInfo;
 	const value =
 		modelInfo?.maxInputTokens ??
@@ -236,6 +235,17 @@ function filterAvailableExtensionTools(
 	return filterDisabledTools(filterToolsByPolicies(tools, toolPolicies));
 }
 
+function extractMessageTextKey(msg: Message | MessageWithMetadata): string | undefined {
+	if (msg.role !== "user" || !Array.isArray(msg.content) || msg.content.length !== 1) {
+		return undefined;
+	}
+	const first = msg.content[0];
+	if (first && typeof first === "object" && "type" in first && first.type === "text" && typeof first.text === "string") {
+		return first.text;
+	}
+	return undefined;
+}
+
 function mergeRuntimeHooks(
 	layers: Array<Partial<AgentRuntimeHooks> | undefined>,
 ): Partial<AgentRuntimeHooks> {
@@ -254,7 +264,7 @@ function mergeRuntimeHooks(
 			for (const hook of hooks) {
 				const result = await hook.beforeRun?.(ctx);
 				if (!result) continue;
-				if (result.stop) return result;
+				if (result.stop) return { ...aggregate, ...result };
 				const appendContext = [aggregate?.appendContext, result.appendContext]
 					.filter((value): value is string => Boolean(value?.trim()))
 					.join("\n\n");
@@ -279,7 +289,7 @@ function mergeRuntimeHooks(
 			for (const hook of hooks) {
 				const result = await hook.beforeModel?.({ ...ctx, request });
 				if (!result) continue;
-				if (result.stop) return result;
+				if (result.stop) return { ...aggregate, ...result };
 				aggregate = {
 					...aggregate,
 					...result,
@@ -311,7 +321,7 @@ function mergeRuntimeHooks(
 			for (const hook of hooks) {
 				const result = await hook.beforeTool?.({ ...ctx, input });
 				if (!result) continue;
-				if (result.stop || result.skip) return result;
+				if (result.stop || result.skip) return { ...aggregate, ...result };
 				aggregate = { ...aggregate, ...result };
 				if (Object.hasOwn(result, "input")) {
 					input = result.input;
@@ -327,7 +337,7 @@ function mergeRuntimeHooks(
 			for (const hook of hooks) {
 				const next = await hook.afterTool?.({ ...ctx, result });
 				if (!next) continue;
-				if (next.stop) return next;
+				if (next.stop) return { ...aggregate, ...next };
 				aggregate = { ...aggregate, ...next };
 				if (next.result) {
 					result = next.result;
@@ -417,7 +427,8 @@ export class SessionRuntime {
 	private readonly conversation: ConversationStore;
 	private readonly toolResultCache: ToolResultCache;
 	private cacheableToolNames = new Set<string>();
-	private readonly maxCachedResultChars: number;
+	private readonly envMaxToolResultChars: number | undefined;
+	private maxCachedResultChars: number;
 	private pendingTerminalError:
 		| Extract<AgentEvent, { type: "error" }>
 		| undefined;
@@ -479,6 +490,14 @@ export class SessionRuntime {
 	private toolInputs = new Map<string, unknown>();
 	/** Tracks toolCallIds already inspected by `beforeTool` so `tool-started` does not double-count. */
 	private inspectedLoopToolCallIds = new Set<string>();
+	/** Tracks toolCallIds that already triggered a hard-loop mistake record in `beforeTool`. */
+	private hardLoopHandledToolCallIds = new Set<string>();
+	/**
+	 * Tracker recovery/stop notices appended to `this.conversation` during the active run,
+	 * preserved across runtime snapshot replacements and injected into subsequent model requests.
+	 */
+	private currentRunNotices: MessageWithMetadata[] = [];
+	private pendingModelNotices: MessageWithMetadata[] = [];
 	/**
 	 * Per-turn tool outcome counters used by the MistakeTracker wiring.
 	 * Reset on every `turn-started` event; consumed on `turn-finished`
@@ -519,23 +538,24 @@ export class SessionRuntime {
 			config.sessionId ?? this.agentId,
 		);
 		const envMessageBuilderOptions = getMessageBuilderOptionsFromEnv();
+		this.envMaxToolResultChars = envMessageBuilderOptions.maxToolResultChars;
 		const initialBudgets = resolveConstrainedContextBudgets(
 			resolveModelContextWindow(tryGetModelInfo(this.config), this.config),
 		);
 		const messageBuilderOptions = {
 			...(initialBudgets
 				? {
-						maxToolResultChars: initialBudgets.maxToolResultChars,
-						maxFileContentChars: initialBudgets.maxFileContentChars,
-						// Keep read_files' self-windowed output intact while tightening
-						// generic tool results (which now cache oversized payloads).
-						maxReadResultChars: initialBudgets.maxFileContentChars,
-						minOutdatedRewriteBytes: initialBudgets.minOutdatedRewriteBytes,
-						staleToolResultAfterMessages:
-							initialBudgets.staleToolResultAfterMessages,
-						staleSkillResultAfterMessages:
-							initialBudgets.staleSkillResultAfterMessages,
-					}
+					maxToolResultChars: initialBudgets.maxToolResultChars,
+					maxFileContentChars: initialBudgets.maxFileContentChars,
+					// Keep read_files' self-windowed output intact while tightening
+					// generic tool results (which now cache oversized payloads).
+					maxReadResultChars: initialBudgets.maxFileContentChars,
+					minOutdatedRewriteBytes: initialBudgets.minOutdatedRewriteBytes,
+					staleToolResultAfterMessages:
+						initialBudgets.staleToolResultAfterMessages,
+					staleSkillResultAfterMessages:
+						initialBudgets.staleSkillResultAfterMessages,
+				}
 				: {}),
 			...envMessageBuilderOptions,
 			// If an explicit env cap was supplied for maxToolResultChars, honor its
@@ -605,10 +625,7 @@ export class SessionRuntime {
 			getConversationId: () => this.conversation.getConversationId(),
 			getActiveRunId: () => this.activeRunId ?? "",
 			appendRecoveryNotice: (message, _reason) => {
-				this.conversation.appendMessage({
-					role: "user",
-					content: [{ type: "text", text: message }],
-				});
+				this.appendTrackerNotice(message);
 			},
 		});
 		const loopDetectionInput = config.execution?.loopDetection;
@@ -618,6 +635,39 @@ export class SessionRuntime {
 				? undefined
 				: loopDetectionInput;
 		this.loopTracker = new LoopDetectionTracker(loopConfig);
+	}
+
+	private appendTrackerNotice(message: string): void {
+		const notice: MessageWithMetadata = {
+			role: "user",
+			content: [{ type: "text", text: message }],
+		};
+		this.currentRunNotices.push(notice);
+		this.pendingModelNotices.push(notice);
+		this.conversation.appendMessage(notice);
+	}
+
+	private mergePreservedRunNotices(
+		messages: MessageWithMetadata[],
+	): MessageWithMetadata[] {
+		if (this.currentRunNotices.length === 0) {
+			return messages;
+		}
+		const existingUserTexts = new Set<string>();
+		for (const msg of messages) {
+			const key = extractMessageTextKey(msg);
+			if (key !== undefined) {
+				existingUserTexts.add(key);
+			}
+		}
+		const missingNotices = this.currentRunNotices.filter((notice) => {
+			const key = extractMessageTextKey(notice);
+			return key !== undefined && !existingUserTexts.has(key);
+		});
+		if (missingNotices.length === 0) {
+			return messages;
+		}
+		return [...messages, ...missingNotices];
 	}
 
 	// -------------------------------------------------------------------
@@ -801,7 +851,7 @@ export class SessionRuntime {
 			 * any other caller awaiting `run()` / `continue()`, still receives the
 			 * same result or error it would have received without this observer.
 			 */
-			void this.activeRunPromise.catch(() => {});
+			void this.activeRunPromise.catch(() => { });
 		}
 		this.activeRuntime?.abort(message);
 	}
@@ -812,7 +862,17 @@ export class SessionRuntime {
 			if (!this.abortRequested || !this.activeRunPromise) {
 				throw new SessionRunInProgressError(this.agentId);
 			}
-			await this.activeRunPromise;
+			try {
+				await this.activeRunPromise;
+			} catch {
+				// Draining an aborted run during shutdown must still complete session teardown.
+			}
+		} else if (this.activeRunPromise) {
+			try {
+				await this.activeRunPromise;
+			} catch {
+				// Ignore terminal run rejection while draining final settlement microtasks.
+			}
 		}
 		if (this.shutdownCalled) {
 			return;
@@ -898,6 +958,8 @@ export class SessionRuntime {
 		userFiles?: string[];
 		isContinue: boolean;
 	}): Promise<AgentResult> {
+		this.abortRequested = false;
+		this.abortReason = undefined;
 		let activePromise!: Promise<AgentResult>;
 		activePromise = this.executeRunWithAuthRetry(input)
 			.then(
@@ -918,6 +980,8 @@ export class SessionRuntime {
 				},
 			)
 			.finally(() => {
+				this.abortRequested = false;
+				this.abortReason = undefined;
 				if (this.activeRunPromise === activePromise) {
 					this.activeRunPromise = null;
 				}
@@ -931,7 +995,7 @@ export class SessionRuntime {
 		source: "result" | "thrown",
 	): void {
 		this.conversation.appendMessage({
-			id: `error_${crypto.randomUUID()}`,
+			id: `error_${randomUUID()}`,
 			role: "assistant",
 			content: [{ type: "text", text: message }],
 			ts: Date.now(),
@@ -944,11 +1008,11 @@ export class SessionRuntime {
 			event?.error.message === message
 				? event
 				: {
-						type: "error",
-						error: new Error(message),
-						recoverable: false,
-						iteration: 0,
-					},
+					type: "error",
+					error: new Error(message),
+					recoverable: false,
+					iteration: 0,
+				},
 		);
 		// Count terminal visible failures without collecting provider error text,
 		// prompts, credentials, or transcript content.
@@ -978,6 +1042,8 @@ export class SessionRuntime {
 	}): Promise<AgentResult> {
 		const result = await this.executeRunInternal(input);
 		if (
+			this.abortRequested ||
+			this.shutdownCalled ||
 			result.finishReason !== "error" ||
 			!this.config.onAuthError ||
 			!isLikelyAuthError(result.text)
@@ -985,7 +1051,7 @@ export class SessionRuntime {
 			return result;
 		}
 		const refreshed = await this.config.onAuthError().catch(() => false);
-		if (!refreshed) {
+		if (!refreshed || this.abortRequested || this.shutdownCalled) {
 			return result;
 		}
 		const retryResult = await this.executeRunInternal({ isContinue: true });
@@ -1012,202 +1078,233 @@ export class SessionRuntime {
 			);
 		}
 		this.running = true;
-		this.abortRequested = false;
-		this.abortReason = undefined;
 		this.activeRunId = `run_${Date.now()}_${Math.random()
 			.toString(36)
 			.slice(2, 8)}`;
-		// Lazily initialize contribution-registry extensions on the
-		// first run, before runtime construction.
-		await this.initializeExtensions();
-		this.eventAdapter.reset();
-		this.currentRunToolCalls = [];
-		this.currentRunUsage = { inputTokens: 0, outputTokens: 0 };
-		this.toolStartedAt.clear();
-		this.toolInputs.clear();
-		this.inspectedLoopToolCallIds.clear();
-		this.currentTurnSuccessfulTools = 0;
-		this.currentTurnFailedTools = 0;
-		this.currentTurnFailureDetails = [];
-		this.activeTrackerWork = Promise.resolve();
-		this.trackerAbortInFlight = false;
-		this.trackerStopReason = undefined;
 
+		let unsubscribe: (() => void) | undefined;
+		let runHealth: RunHealthObserver | undefined;
+		let runResult: AgentRunResult | undefined;
+		let thrownError: Error | undefined;
 		const startedAt = new Date();
-		const effectiveUserMessage = input.userMessage;
 
-		// Append the user turn (if any) to the conversation store. This
-		// must happen BEFORE we snapshot `initialMessages` below so the
-		// runtime sees the user message as part of its seed — we then
-		// pass an empty input to `runtime.run()` so the runtime does not
-		// append the message a second time (AgentRuntime.execute treats
-		// a falsy input as "no additional messages", per
-		// packages/agents/src/agent-runtime.ts normalizeInput path).
-		if (effectiveUserMessage !== undefined) {
-			const content = await buildUserTurnContent(
-				effectiveUserMessage,
-				input.userImages,
-				input.userFiles,
-				this.config.userFileContentLoader,
+		try {
+			// Lazily initialize contribution-registry extensions on the
+			// first run, before runtime construction.
+			await this.initializeExtensions();
+			this.eventAdapter.reset();
+			this.pendingTerminalError = undefined;
+			this.currentRunToolCalls = [];
+			this.currentRunUsage = { inputTokens: 0, outputTokens: 0 };
+			this.toolStartedAt.clear();
+			this.toolInputs.clear();
+			this.inspectedLoopToolCallIds.clear();
+			this.hardLoopHandledToolCallIds.clear();
+			this.currentRunNotices = [];
+			this.pendingModelNotices = [];
+			this.currentTurnSuccessfulTools = 0;
+			this.currentTurnFailedTools = 0;
+			this.currentTurnFailureDetails = [];
+			this.activeTrackerWork = Promise.resolve();
+			this.trackerAbortInFlight = false;
+			this.trackerStopReason = undefined;
+
+			const effectiveUserMessage = input.userMessage;
+
+			// Append the user turn (if any) to the conversation store. This
+			// must happen BEFORE we snapshot `initialMessages` below so the
+			// runtime sees the user message as part of its seed — we then
+			// pass an empty input to `runtime.run()` so the runtime does not
+			// append the message a second time (AgentRuntime.execute treats
+			// a falsy input as "no additional messages", per
+			// packages/agents/src/agent-runtime.ts normalizeInput path).
+			if (effectiveUserMessage !== undefined) {
+				const content = await buildUserTurnContent(
+					effectiveUserMessage,
+					input.userImages,
+					input.userFiles,
+					this.config.userFileContentLoader,
+				);
+				this.conversation.appendMessage({
+					id: randomUUID(),
+					role: "user",
+					content,
+				});
+			}
+
+			// Build the AgentRuntime for this turn.
+			const agentModel = createAgentModelFromConfig(
+				this.config,
+				this.logger,
+				this.telemetry,
 			);
-			this.conversation.appendMessage({
-				id: crypto.randomUUID(),
-				role: "user",
-				content,
-			});
-		}
-
-		// Build the AgentRuntime for this turn.
-		const agentModel = createAgentModelFromConfig(
-			this.config,
-			this.logger,
-			this.telemetry,
-		);
-		// Merge extension-contributed tools with the config-declared
-		// tools for this turn. Extensions register tools via
-		// `api.registerTool` during `setup()` — parity with legacy
-		// `Agent.ensureExtensionsInitialized` at pre-Step-9 `agent.ts:1140-1146`
-		// which merged `this.contributionRegistry.getRegisteredTools()`
-		// into `this.config.tools`. Dedupe by name so a config tool
-		// wins over a same-named extension tool (legacy behaviour:
-		// `validateTools` rejects duplicates; here we prefer the
-		// explicitly-declared config tool).
-		const extensionToolsByName = new Map<string, AgentTool>();
-		for (const tool of this.contributionRegistry.getRegisteredTools()) {
-			extensionToolsByName.set(tool.name, tool);
-		}
-		const extensionTools = filterAvailableExtensionTools(
-			[...extensionToolsByName.values()],
-			this.config.toolPolicies,
-		);
-		const mergedToolsByName = new Map<string, AgentTool>();
-		for (const tool of extensionTools) {
-			mergedToolsByName.set(tool.name, tool);
-		}
-		for (const tool of this.config.tools) {
-			mergedToolsByName.set(tool.name, tool);
-		}
-		const conversationId = this.conversation.getConversationId();
-		const modelInfo = tryGetModelInfo(this.config);
-		const dedicatedImageGeneration = usesImageGenerationOperation(
-			modelInfo ?? {},
-		);
-		const toolCallingDisabled =
-			dedicatedImageGeneration || !modelSupportsToolCalling(modelInfo ?? {});
-		const availableTools = filterAvailableExtensionTools(
-			Array.from(mergedToolsByName.values()),
-			this.config.toolPolicies,
-		);
-		const tools = toolCallingDisabled ? [] : availableTools;
-		const systemPrompt = await this.composeSystemPrompt(
-			new Set(tools.map((tool) => tool.name)),
-		);
-		// Seed initialMessages with the full prior transcript (including
-		// the user message we just appended) so multi-turn history is
-		// preserved across runs. Fixes P1 #1: prior turns were silently
-		// lost because `createAgentRuntimeConfig` received no seed and
-		// `replaceMessages(runResult.messages)` downstream overwrote the
-		// conversation with just the current-turn trail.
-		const initialMessages = messagesToAgentMessages(
-			this.conversation.getMessages(),
-		);
-		this.cacheableToolNames = new Set(
-			tools
-				.filter((tool) => tool.resultPolicy === "cache-oversized")
-				.map((tool) => tool.name.toLowerCase()),
-		);
-		const runHealth =
-			this.telemetry &&
-			new RunHealthObserver(this.telemetry, {
+			// Merge extension-contributed tools with the config-declared
+			// tools for this turn. Extensions register tools via
+			// `api.registerTool` during `setup()` — parity with legacy
+			// `Agent.ensureExtensionsInitialized` at pre-Step-9 `agent.ts:1140-1146`
+			// which merged `this.contributionRegistry.getRegisteredTools()`
+			// into `this.config.tools`. Dedupe by name so a config tool
+			// wins over a same-named extension tool (legacy behaviour:
+			// `validateTools` rejects duplicates; here we prefer the
+			// explicitly-declared config tool).
+			const extensionToolsByName = new Map<string, AgentTool>();
+			for (const tool of this.contributionRegistry.getRegisteredTools()) {
+				extensionToolsByName.set(tool.name, tool);
+			}
+			const extensionTools = filterAvailableExtensionTools(
+				[...extensionToolsByName.values()],
+				this.config.toolPolicies,
+			);
+			const mergedToolsByName = new Map<string, AgentTool>();
+			for (const tool of extensionTools) {
+				mergedToolsByName.set(tool.name, tool);
+			}
+			for (const tool of this.config.tools) {
+				mergedToolsByName.set(tool.name, tool);
+			}
+			const conversationId = this.conversation.getConversationId();
+			const modelInfo = tryGetModelInfo(this.config);
+			const dedicatedImageGeneration = usesImageGenerationOperation(
+				modelInfo ?? {},
+			);
+			const toolCallingDisabled =
+				dedicatedImageGeneration || !modelSupportsToolCalling(modelInfo ?? {});
+			const availableTools = filterAvailableExtensionTools(
+				Array.from(mergedToolsByName.values()),
+				this.config.toolPolicies,
+			);
+			const tools = toolCallingDisabled ? [] : availableTools;
+			const systemPrompt = await this.composeSystemPrompt(
+				new Set(tools.map((tool) => tool.name)),
+			);
+			// Seed initialMessages with the full prior transcript (including
+			// the user message we just appended) so multi-turn history is
+			// preserved across runs. Fixes P1 #1: prior turns were silently
+			// lost because `createAgentRuntimeConfig` received no seed and
+			// `replaceMessages(runResult.messages)` downstream overwrote the
+			// conversation with just the current-turn trail.
+			const initialMessages = messagesToAgentMessages(
+				this.conversation.getMessages(),
+			);
+			this.cacheableToolNames = new Set(
+				tools
+					.filter((tool) => tool.resultPolicy === "cache-oversized")
+					.map((tool) => tool.name.toLowerCase()),
+			);
+			runHealth =
+				this.telemetry &&
+				new RunHealthObserver(this.telemetry, {
+					sessionId: this.config.sessionId,
+					isSubagent: Boolean(this.parentAgentId),
+					providerId: this.config.providerId,
+					modelId: this.config.modelId,
+				});
+			const turnConstrainedBudgets = resolveConstrainedContextBudgets(
+				resolveModelContextWindow(modelInfo, this.config),
+			);
+			this.maxCachedResultChars =
+				this.envMaxToolResultChars ??
+				turnConstrainedBudgets?.maxToolResultChars ??
+				DEFAULT_MAX_TOOL_RESULT_CHARS;
+			const runtimeConfig = createAgentRuntimeConfig({
+				agentConfig: this.config,
 				sessionId: this.config.sessionId,
-				isSubagent: Boolean(this.parentAgentId),
-				providerId: this.config.providerId,
-				modelId: this.config.modelId,
-			});
-		const turnConstrainedBudgets = resolveConstrainedContextBudgets(
-			resolveModelContextWindow(modelInfo, this.config),
-		);
-		const runtimeConfig = createAgentRuntimeConfig({
-			agentConfig: this.config,
-			sessionId: this.config.sessionId,
-			agentId: this.agentId,
-			conversationId,
-			parentAgentId: this.parentAgentId,
-			model: agentModel,
-			logger: this.logger,
-			telemetry: this.telemetry,
-			runEndTelemetryProperties: runHealth
-				? () => runHealth.endProperties()
-				: undefined,
-			tools,
-			toolContextMetadata: {
-				modelSupportsImages: modelSupportsImageInput(modelInfo ?? {}),
-				...(turnConstrainedBudgets
-					? {
+				agentId: this.agentId,
+				conversationId,
+				parentAgentId: this.parentAgentId,
+				model: agentModel,
+				logger: this.logger,
+				telemetry: this.telemetry,
+				runEndTelemetryProperties: runHealth
+					? () => runHealth!.endProperties()
+					: undefined,
+				tools,
+				toolContextMetadata: {
+					modelSupportsImages: modelSupportsImageInput(modelInfo ?? {}),
+					...(turnConstrainedBudgets
+						? {
 							maxReadOutputChars: turnConstrainedBudgets.maxReadOutputChars,
 							maxReadLines: turnConstrainedBudgets.maxReadLines,
 						}
-					: {}),
-				...this.config.toolContextMetadata,
-				toolResultCache: this.toolResultCache,
-			},
-			hooks: this.createRuntimeHooks(),
-			prepareTurn: this.createRuntimePrepareTurn(modelInfo, tools),
-			initialMessages,
-			completionPolicy: toolCallingDisabled ? null : undefined,
-			systemPrompt,
-		});
-		const runtime = this.createAgentRuntimeImpl(runtimeConfig);
-		this.activeRuntime = runtime;
+						: {}),
+					...this.config.toolContextMetadata,
+					toolResultCache: this.toolResultCache,
+				},
+				hooks: this.createRuntimeHooks(),
+				prepareTurn: this.createRuntimePrepareTurn(modelInfo, tools),
+				initialMessages,
+				completionPolicy: toolCallingDisabled ? null : undefined,
+				systemPrompt,
+			});
+			const runtime = this.createAgentRuntimeImpl(runtimeConfig);
+			this.activeRuntime = runtime;
 
-		// Subscribe to runtime events; fan out legacy events to listeners
-		// and keep private book-keeping for tool-call records / usage.
-		const unsubscribe = runtime.subscribe((event: AgentRuntimeEvent) => {
-			// AgentRuntime does not accept abort() until run-started. Retain an abort
-			// requested during finite startup and forward it at that existing lifecycle
-			// boundary instead of adding a second initialization-cancellation path.
-			if (event.type === "run-started" && this.abortRequested) {
-				runtime.abort(this.abortReason);
+			// Subscribe to runtime events; fan out legacy events to listeners
+			// and keep private book-keeping for tool-call records / usage.
+			unsubscribe = runtime.subscribe((event: AgentRuntimeEvent) => {
+				// AgentRuntime does not accept abort() until run-started. Retain an abort
+				// requested during finite startup and forward it at that existing lifecycle
+				// boundary instead of adding a second initialization-cancellation path.
+				if (event.type === "run-started" && this.abortRequested) {
+					runtime.abort(this.abortReason);
+				}
+				runHealth?.observe(event);
+				this.handleRuntimeEvent(event);
+			});
+			if (this.config.abortSignal) {
+				if (this.config.abortSignal.aborted) {
+					this.handleExternalAbort();
+				} else {
+					this.config.abortSignal.addEventListener(
+						"abort",
+						this.handleExternalAbort,
+						{ once: true },
+					);
+				}
 			}
-			runHealth?.observe(event);
-			this.handleRuntimeEvent(event);
-		});
-		if (this.config.abortSignal) {
-			if (this.config.abortSignal.aborted) {
-				this.handleExternalAbort();
-			} else {
-				this.config.abortSignal.addEventListener(
-					"abort",
-					this.handleExternalAbort,
-					{ once: true },
+
+			try {
+				// Pass empty input so AgentRuntime does not duplicate the
+				// user message we already seeded via `initialMessages`. The
+				// runtime's `normalizeInput` treats `""`/`undefined` as
+				// "no extra messages".
+				if (input.isContinue) {
+					runResult = await runtime.continue(undefined);
+				} else {
+					runResult = await runtime.run("");
+				}
+			} catch (error) {
+				thrownError = error instanceof Error ? error : new Error(String(error));
+			}
+
+			// Drain any in-flight tracker work (mistake/loop side-effects
+			// queued from handleRuntimeEvent) before syncing the final transcript
+			// so recovery/stop notices are never lost.
+			try {
+				await this.activeTrackerWork;
+			} catch (error) {
+				this.logger?.error?.(
+					"SessionRuntime tracker work failed during drain",
+					{ agentId: this.agentId, error },
 				);
 			}
-		}
 
-		let runResult: AgentRunResult | undefined;
-		let thrownError: Error | undefined;
-		try {
-			// Pass empty input so AgentRuntime does not duplicate the
-			// user message we already seeded via `initialMessages`. The
-			// runtime's `normalizeInput` treats `""`/`undefined` as
-			// "no extra messages".
-			if (input.isContinue) {
-				runResult = await runtime.continue(undefined);
-			} else {
-				runResult = await runtime.run("");
+			// Persist the runtime's message trail back into the conversation
+			// store so later turns see assistant output, while preserving any
+			// recovery/stop notices appended by MistakeTracker or LoopDetectionTracker.
+			if (runResult && runResult.messages.length > 0) {
+				const replacement = this.mergePreservedRunNotices(
+					agentMessagesToMessagesWithMetadata(runResult.messages),
+				);
+				this.conversation.replaceMessages(replacement);
 			}
-		} catch (error) {
-			thrownError = error instanceof Error ? error : new Error(String(error));
 		} finally {
-			unsubscribe();
+			unsubscribe?.();
 			runHealth?.dispose();
 			this.config.abortSignal?.removeEventListener(
 				"abort",
 				this.handleExternalAbort,
 			);
-			// Drain any in-flight tracker work (mistake/loop side-effects
-			// queued from handleRuntimeEvent) before we clear state so a
-			// late abort can still reach the runtime if needed.
 			try {
 				await this.activeTrackerWork;
 			} catch (error) {
@@ -1218,19 +1315,6 @@ export class SessionRuntime {
 			}
 			this.activeRuntime = null;
 			this.running = false;
-			this.abortRequested = false;
-			this.abortReason = undefined;
-		}
-
-		// Persist the runtime's message trail back into the conversation
-		// store so later turns see assistant output. The runtime state
-		// was seeded with the full transcript, so `runResult.messages`
-		// IS the complete new transcript (seed + newly-produced turn).
-		if (runResult && runResult.messages.length > 0) {
-			const replacement = agentMessagesToMessagesWithMetadata(
-				runResult.messages,
-			);
-			this.conversation.replaceMessages(replacement);
 		}
 
 		const endedAt = new Date();
@@ -1330,6 +1414,9 @@ export class SessionRuntime {
 						input: ctx.input ?? ctx.toolCall.input,
 					});
 					if (verdict.kind === "hard") {
+						if (ctx.toolCall.toolCallId) {
+							this.hardLoopHandledToolCallIds.add(ctx.toolCall.toolCallId);
+						}
 						const stopMsg =
 							verdict.message ??
 							`Detected repeated tool calls to \`${ctx.toolCall.toolName}\`; stopping to avoid a loop.`;
@@ -1389,7 +1476,12 @@ export class SessionRuntime {
 				if (control?.stop) {
 					return control;
 				}
-				const messages = control?.messages ?? ctx.request.messages;
+				let messages = control?.messages ?? ctx.request.messages;
+				if (this.pendingModelNotices.length > 0) {
+					const noticesToInject = this.pendingModelNotices.splice(0);
+					const agentNotices = messagesToAgentMessages(noticesToInject);
+					messages = [...messages, ...agentNotices];
+				}
 				const preparedMessages =
 					await this.prepareMessagesForModelRequest(messages);
 				return {
@@ -1405,12 +1497,12 @@ export class SessionRuntime {
 		tools: AgentTool[],
 	):
 		| ((context: AgentRuntimePrepareTurnContext) => Promise<
-				| {
-						messages?: readonly AgentMessage[];
-						systemPrompt?: string;
-				  }
-				| undefined
-		  >)
+			| {
+				messages?: readonly AgentMessage[];
+				systemPrompt?: string;
+			}
+			| undefined
+		>)
 		| undefined {
 		const prepareTurn = this.config.prepareTurn;
 		if (!prepareTurn) {
@@ -1539,10 +1631,10 @@ export class SessionRuntime {
 				const isError = isExplicitError || batchFailureError !== undefined;
 				const errorText = isExplicitError
 					? formatToolResultError(
-							resultPart?.type === "tool-result"
-								? resultPart.output
-								: undefined,
-						)
+						resultPart?.type === "tool-result"
+							? resultPart.output
+							: undefined,
+					)
 					: batchFailureError;
 				const record: ToolCallRecord = {
 					id: event.toolCall.toolCallId,
@@ -1560,7 +1652,10 @@ export class SessionRuntime {
 					endedAt,
 				};
 				this.currentRunToolCalls.push(record);
-				if (event.toolCall.execution) {
+				if (
+					event.toolCall.execution ||
+					this.hardLoopHandledToolCallIds.has(event.toolCall.toolCallId)
+				) {
 					break;
 				}
 				// Per-turn success/failure bookkeeping for MistakeTracker.
@@ -1588,9 +1683,8 @@ export class SessionRuntime {
 					this.enqueueMistakeRecord({
 						iteration: event.iteration,
 						reason: "tool_execution_failed",
-						details: `${failed} tool call(s) failed${
-							details ? `: ${details}` : ""
-						}`,
+						details: `${failed} tool call(s) failed${details ? `: ${details}` : ""
+							}`,
 					});
 				} else if (succeeded > 0) {
 					// Productive turn — reset the tracker so transient
@@ -1634,7 +1728,9 @@ export class SessionRuntime {
 	): void {
 		if (snapshotMessages.length > 0) {
 			this.conversation.replaceMessages(
-				agentMessagesToMessagesWithMetadata(snapshotMessages),
+				this.mergePreservedRunNotices(
+					agentMessagesToMessagesWithMetadata(snapshotMessages),
+				),
 			);
 			return;
 		}
@@ -1649,10 +1745,12 @@ export class SessionRuntime {
 			fallbackMessages,
 		).filter((message) => !message.id || !existingIds.has(message.id));
 		if (newMessages.length === 0) return;
-		this.conversation.replaceMessages([
-			...this.conversation.getMessages(),
-			...newMessages,
-		]);
+		this.conversation.replaceMessages(
+			this.mergePreservedRunNotices([
+				...this.conversation.getMessages(),
+				...newMessages,
+			]),
+		);
 	}
 
 	private emitLegacyEvent(event: AgentEvent): void {
@@ -1699,10 +1797,7 @@ export class SessionRuntime {
 		}
 		if (verdict.kind === "soft") {
 			if (verdict.message) {
-				this.conversation.appendMessage({
-					role: "user",
-					content: [{ type: "text", text: verdict.message }],
-				});
+				this.appendTrackerNotice(verdict.message);
 			}
 			return;
 		}
@@ -1747,10 +1842,7 @@ export class SessionRuntime {
 				this.loopTracker.reset();
 				this.trackerAbortInFlight = true;
 				this.trackerStopReason = outcome.reason ?? outcome.message;
-				this.conversation.appendMessage({
-					role: "user",
-					content: [{ type: "text", text: outcome.message }],
-				});
+				this.appendTrackerNotice(outcome.message);
 				this.activeRuntime?.abort(outcome.reason ?? outcome.message);
 			} else if (outcome.limitReached) {
 				this.loopTracker.reset();
@@ -1775,18 +1867,18 @@ export class SessionRuntime {
 			"";
 		const usage: LegacyAgentUsage = runResult
 			? {
-					inputTokens: runResult.usage.inputTokens,
-					outputTokens: runResult.usage.outputTokens,
-					cacheReadTokens:
-						runResult.usage.cacheReadTokens > 0
-							? runResult.usage.cacheReadTokens
-							: undefined,
-					cacheWriteTokens:
-						runResult.usage.cacheWriteTokens > 0
-							? runResult.usage.cacheWriteTokens
-							: undefined,
-					totalCost: runResult.usage.totalCost,
-				}
+				inputTokens: runResult.usage.inputTokens,
+				outputTokens: runResult.usage.outputTokens,
+				cacheReadTokens:
+					runResult.usage.cacheReadTokens > 0
+						? runResult.usage.cacheReadTokens
+						: undefined,
+				cacheWriteTokens:
+					runResult.usage.cacheWriteTokens > 0
+						? runResult.usage.cacheWriteTokens
+						: undefined,
+				totalCost: runResult.usage.totalCost,
+			}
 			: this.currentRunUsage;
 		const messages = this.conversation.getMessages();
 		const modelInfo = tryGetModelInfo(this.config);

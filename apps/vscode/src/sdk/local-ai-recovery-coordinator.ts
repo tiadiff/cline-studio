@@ -43,6 +43,16 @@ export function parseContextOverflowError(errorMessage?: string): ParsedContextO
 			availableContextTokens: Number(llamaMatch[2]),
 		}
 	}
+	// Generic explicit count: "input/prompt (55872 tokens) exceeds maximum context length (49152 tokens)"
+	const genericCountMatch = errorMessage.match(
+		/(?:input|prompt|request|messages?)\s*(?:of|:)?\s*\(?\s*(\d+)\s*tokens?\s*\)?\s*exceeds?\s+(?:the\s+)?(?:maximum|available)?\s*context\s*(?:length|window|limit|size)\s*(?:of|:)?\s*\(?\s*(\d+)\s*tokens?\s*\)?/i,
+	)
+	if (genericCountMatch) {
+		return {
+			requestedTokens: Number(genericCountMatch[1]),
+			availableContextTokens: Number(genericCountMatch[2]),
+		}
+	}
 	// Anthropic: "prompt is too long: 213462 tokens > 200000 maximum"
 	const anthropicMatch = errorMessage.match(/prompt\s+is\s+too\s+long:\s*(\d+)\s*tokens?\s*>\s*(\d+)/i)
 	if (anthropicMatch) {
@@ -51,8 +61,8 @@ export function parseContextOverflowError(errorMessage?: string): ParsedContextO
 			availableContextTokens: Number(anthropicMatch[2]),
 		}
 	}
-	// OpenAI: "This model's maximum context length is 49152 tokens. However, your messages resulted in 55872 tokens."
-	const openAiMatch = errorMessage.match(/maximum\s+context\s+length\s+is\s+(\d+)\s*tokens?.*?(\d+)\s*tokens?/i)
+	// OpenAI / vLLM (single-line or multi-line): "This model's maximum context length is 49152 tokens. However, your messages resulted in 55872 tokens."
+	const openAiMatch = errorMessage.match(/maximum\s+context\s+length\s+is\s+(\d+)\s*tokens?[\s\S]*?(\d+)\s*tokens?/i)
 	if (openAiMatch) {
 		return {
 			availableContextTokens: Number(openAiMatch[1]),
@@ -64,7 +74,9 @@ export function parseContextOverflowError(errorMessage?: string): ParsedContextO
 		/\bcontext\s*(?:length|window|limit|size)\s*(?:exceeded|overflow)\b/i.test(errorMessage) ||
 		/\bcontext_length_exceeded\b/i.test(errorMessage) ||
 		/\b(?:prompt|input)\s+is\s+too\s+long\b/i.test(errorMessage) ||
-		/\btoo\s+many\s+tokens\b/i.test(errorMessage)
+		/\btoo\s+many\s+tokens\b/i.test(errorMessage) ||
+		/\bfailed\s+to\s+find\s+free\s+space\s+in\s+the\s+kv\s+cache\b/i.test(errorMessage) ||
+		/\bkv\s+cache\s+(?:is\s+full|overflow)\b/i.test(errorMessage)
 	) {
 		return {}
 	}
@@ -92,6 +104,8 @@ export class LocalAiRecoveryCoordinator {
 	private consecutiveOverflowCount = 0
 	private lastOverflowRequestedTokens?: number
 	private isRecovering = false
+	private recoveryGeneration = 0
+	private activeFetchAbortController?: AbortController
 
 	constructor(private readonly options: LocalAiRecoveryOptions) {
 		this.freeVramUrl = options.freeVramUrl ?? "http://127.0.0.1:8080/_localai/free-vram"
@@ -110,6 +124,10 @@ export class LocalAiRecoveryCoordinator {
 		this.lastOverflowRequestedTokens = undefined
 	}
 
+	private isGenerationCurrent(gen: number): boolean {
+		return this.recoveryGeneration === gen
+	}
+
 	async handleTurnError(customPrompt?: string, errorMessage?: string): Promise<boolean> {
 		if (this.isRecovering) {
 			Logger.log("[LocalAiRecovery] Recovery already in flight; ignoring duplicate error trigger")
@@ -125,11 +143,15 @@ export class LocalAiRecoveryCoordinator {
 		this.attemptTimestamps = this.attemptTimestamps.filter((ts) => now - ts < this.windowMs)
 		this.loopAttemptTimestamps = this.loopAttemptTimestamps.filter((ts) => now - ts < this.windowMs)
 
+		const combinedErrorText = `${customPrompt ?? ""}\n${errorMessage ?? ""}`.toLowerCase()
 		const isLoopAbort = Boolean(
-			customPrompt &&
-				(customPrompt.includes("consecutive identical calls") ||
-					customPrompt.includes("stopping to avoid a loop") ||
-					customPrompt.includes("stopped due to repeated errors")),
+			(customPrompt || errorMessage) &&
+				(combinedErrorText.includes("consecutive identical calls") ||
+					combinedErrorText.includes("stopping to avoid a loop") ||
+					combinedErrorText.includes("stopped due to repeated errors") ||
+					combinedErrorText.includes("identical tool calls") ||
+					combinedErrorText.includes("runaway tool loop") ||
+					combinedErrorText.includes("mistake_limit_reached")),
 		)
 
 		if (isLoopAbort && this.loopAttemptTimestamps.length >= this.maxLoopRecoveryAttempts) {
@@ -178,8 +200,12 @@ export class LocalAiRecoveryCoordinator {
 		const overflowAggressivenessLevel = overflowInfo ? this.consecutiveOverflowCount : undefined
 		if (overflowInfo) {
 			this.consecutiveOverflowCount += 1
-			this.lastOverflowRequestedTokens = overflowInfo.requestedTokens
+			if (overflowInfo.requestedTokens !== undefined) {
+				this.lastOverflowRequestedTokens = overflowInfo.requestedTokens
+			}
 		}
+
+		const myGen = ++this.recoveryGeneration
 		this.isRecovering = true
 
 		try {
@@ -194,29 +220,42 @@ export class LocalAiRecoveryCoordinator {
 			// activeSession.isRunning is true, and send() while running queues into a dying error turn.
 			if (this.options.waitForSessionIdle || this.options.isSessionRunning) {
 				await new Promise((resolve) => setTimeout(resolve, 150))
+				if (!this.isGenerationCurrent(myGen)) {
+					return false
+				}
 				try {
 					await this.options.waitForSessionIdle?.()
 				} catch (waitErr) {
 					Logger.warn("[LocalAiRecovery] waitForSessionIdle warning:", waitErr)
 				}
+				if (!this.isGenerationCurrent(myGen)) {
+					return false
+				}
 				let waitCycles = 0
 				while (this.options.isSessionRunning?.() && waitCycles < 40) {
 					await new Promise((resolve) => setTimeout(resolve, 250))
+					if (!this.isGenerationCurrent(myGen)) {
+						return false
+					}
 					waitCycles++
 				}
+			}
+
+			if (!this.isGenerationCurrent(myGen)) {
+				return false
 			}
 
 			// Step 2: Free VRAM / unload model from LocalAI Gateway.
 			// Skip on pure context-window overflow: the loaded model is healthy and unloading wastes 5-15s.
 			if (!overflowInfo) {
+				const controller = new AbortController()
+				this.activeFetchAbortController = controller
+				const timeout = setTimeout(() => controller.abort(), 16000)
 				try {
-					const controller = new AbortController()
-					const timeout = setTimeout(() => controller.abort(), 16000)
 					const res = await fetch(this.freeVramUrl, {
 						method: "POST",
 						signal: controller.signal,
 					})
-					clearTimeout(timeout)
 					if (res.ok) {
 						Logger.log("[LocalAiRecovery] Successfully flushed VRAM via LocalAI Gateway")
 					}
@@ -225,7 +264,16 @@ export class LocalAiRecoveryCoordinator {
 						"[LocalAiRecovery] Failed to notify LocalAI Gateway to free VRAM (gateway might be idle/down):",
 						fetchErr,
 					)
+				} finally {
+					clearTimeout(timeout)
+					if (this.activeFetchAbortController === controller) {
+						this.activeFetchAbortController = undefined
+					}
 				}
+			}
+
+			if (!this.isGenerationCurrent(myGen)) {
+				return false
 			}
 
 			// Step 3: Compact context window (non-fatal: always continue to Step 4 even if compaction is skipped or fails)
@@ -246,13 +294,24 @@ export class LocalAiRecoveryCoordinator {
 				Logger.warn("[LocalAiRecovery] Compacting context window skipped or failed:", compactErr)
 			}
 
+			if (!this.isGenerationCurrent(myGen)) {
+				return false
+			}
+
 			// Ensure session is still idle after compaction and settle state
 			let postCompactCycles = 0
 			while (this.options.isSessionRunning?.() && postCompactCycles < 20) {
 				await new Promise((resolve) => setTimeout(resolve, 250))
+				if (!this.isGenerationCurrent(myGen)) {
+					return false
+				}
 				postCompactCycles++
 			}
 			await new Promise((resolve) => setTimeout(resolve, 500))
+
+			if (!this.isGenerationCurrent(myGen)) {
+				return false
+			}
 
 			// Step 4: Automatically resume task.
 			// On context overflow with no custom prompt, prefer sendRetry (yesButtonClicked / synthetic
@@ -272,11 +331,20 @@ export class LocalAiRecoveryCoordinator {
 			Logger.error("[LocalAiRecovery] Recovery failed with error:", error)
 			return false
 		} finally {
-			this.isRecovering = false
+			if (this.recoveryGeneration === myGen) {
+				this.isRecovering = false
+			}
 		}
 	}
 
 	reset(): void {
+		this.recoveryGeneration += 1
+		if (this.activeFetchAbortController) {
+			try {
+				this.activeFetchAbortController.abort()
+			} catch {}
+			this.activeFetchAbortController = undefined
+		}
 		this.attemptTimestamps = []
 		this.loopAttemptTimestamps = []
 		this.consecutiveOverflowCount = 0

@@ -113,10 +113,16 @@ export class SdkTaskControlCoordinator {
 			if (this.options.sessions.getActiveSession()?.sessionId !== sessionId) {
 				return
 			}
+			this.options.messages.cancelPendingSave()
 			this.options.sessions.setRunning(false)
 
+			const existingMessages = this.options.getTask()?.messageStateHandler.getClineMessages() ?? []
+			const lastTs = existingMessages.length > 0 ? existingMessages[existingMessages.length - 1]!.ts : 0
+			const now = Date.now()
+			const resumeTs = now > lastTs ? now : lastTs + 1
+
 			const resumeMessage: ClineMessage = {
-				ts: Date.now(),
+				ts: resumeTs,
 				type: "ask",
 				ask: "resume_task",
 				text: "",
@@ -232,10 +238,7 @@ export class SdkTaskControlCoordinator {
 					return historyItem
 				}
 
-				const currentTask = this.options.getTask()
-				if (currentTask) {
-					currentTask.messageStateHandler.clear()
-				}
+				this.options.messages.cancelPendingSave()
 
 				// The outgoing task's settings overlay must not apply to the newly
 				// opened task (see clearTaskSettings option doc).
@@ -251,6 +254,12 @@ export class SdkTaskControlCoordinator {
 				if (isSuperseded()) {
 					return historyItem
 				}
+
+				const currentTask = this.options.getTask()
+				if (currentTask) {
+					currentTask.messageStateHandler.clear()
+				}
+
 				const messages = this.options.messages.finalizeMessagesForSave(rawMessages)
 				const cleanedMessages = isLegacyTask
 					? this.appendLegacyTaskWarningAndResumeMessage(messages)
@@ -312,6 +321,9 @@ export class SdkTaskControlCoordinator {
 		// data-loss illusion this exists to prevent.
 		const resumeAsk = sessionStatus === "completed" ? "resume_completed_task" : "resume_task"
 		const cleanedMessages = messages.filter((m) => m.ask !== "resume_task" && m.ask !== "resume_completed_task")
+		if (cleanedMessages.length === 0) {
+			return []
+		}
 		cleanedMessages.push({
 			ts: Date.now(),
 			type: "ask",

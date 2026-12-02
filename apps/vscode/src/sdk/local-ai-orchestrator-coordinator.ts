@@ -1509,7 +1509,53 @@ export class LocalAiOrchestratorCoordinator {
 		return false
 	}
 
+	private checkPlanModeActHandoffStall(): void {
+		if (
+			!this.enabled ||
+			this.options.getCurrentMode() !== "plan" ||
+			!this.options.isSessionRunning() ||
+			this.pendingActModeHandoff ||
+			this.isHandoffInProgress ||
+			this.isActSwitchInFlight ||
+			this.isEvaluatingPlan ||
+			this.isCurrentTaskInformational
+		) {
+			return
+		}
+		const messages = this.options.getClineMessages()
+		let actIntentCount = 0
+		const actIntentRe =
+			/\b(?:end(?:ing)?\s+(?:my\s+)?turn\s+in\s+Plan\s+Mode|execute\b[^\n]{0,80}\bin\s+Act\s+Mode|run\b[^\n]{0,80}\bin\s+Act\s+Mode|switch(?:ing)?\s+to\s+Act\s+Mode)\b/i
+		for (let i = messages.length - 1; i >= 0; i--) {
+			const msg = messages[i]
+			if (msg.type === "say" && (msg.say === "task" || msg.say === "user_feedback" || msg.say === "completion_result")) {
+				break
+			}
+			if (msg.type === "ask" && (msg.ask === "plan_mode_respond" || msg.ask === "completion_result")) {
+				break
+			}
+			if (msg.type === "say" && msg.say === "text" && typeof msg.text === "string" && actIntentRe.test(msg.text)) {
+				actIntentCount++
+				if (actIntentCount >= 2) {
+					break
+				}
+			}
+		}
+		if (actIntentCount < 2) {
+			return
+		}
+		Logger.warn("[LocalAiOrchestrator] Detected Plan Mode tool-call loop while model intends Act Mode; triggering handoff")
+		this.pendingActModeHandoff = true
+		this.emitInfoMessage(
+			this.allocateCardTs(),
+			"## 🛡️ AI Supervisor — Plan-to-Act Loop Recovery\n\nModel repeatedly declared Act Mode execution while still calling read-only tools in **Plan Mode**. Automatically triggering **Act Mode**...",
+			"plan",
+		)
+		void this.triggerActModeFromHandoff()
+	}
+
 	private async checkRetryWatchdog(): Promise<void> {
+		this.checkPlanModeActHandoffStall()
 		if (!this.enabled || this.retryInFlight || !this.options.triggerRetry || !this.options.getTurnPhase) {
 			return
 		}
