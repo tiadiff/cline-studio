@@ -1,4 +1,4 @@
-import { type ChildProcess, execFile, spawn } from "node:child_process"
+import { execFile, spawn } from "node:child_process"
 import fs from "node:fs"
 import path from "node:path"
 import { promisify } from "node:util"
@@ -530,11 +530,15 @@ function formatThinkingPreview(thinkingText: string, estimatedTokens: number, ma
 
 // Windows toast notifications.
 //
-// Spawning a fresh `powershell.exe` per toast is slow (cold start + WinRT type loading) and, while
-// llama-server saturates CPU/GPU, the spawns queue up so toasts show late and all at once. Instead a
-// single long-lived PowerShell worker preloads the WinRT types once and then shows each toast the
-// instant a line arrives on its stdin.
+// Spawning a fresh `powershell.exe` per toast is slow (cold start + WinRT loading) and queues up under
+// CPU/GPU load, dumping all toasts at once. A single long-lived PowerShell worker emits `READY` once
+// WinRT types are loaded and `SHOWN` after each `$notifier.Show(...)`, while `WindowsToastQueue` dispatches
+// notifications strictly one at a time with cooldown spacing so banners never burst simultaneously.
 const TOAST_APP_ID = "{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\WindowsPowerShell\\v1.0\\powershell.exe"
+const DEFAULT_TOAST_INTERVAL_MS = 4500
+const DEFAULT_TOAST_ACK_TIMEOUT_MS = 2500
+const DEFAULT_TOAST_STARTUP_TIMEOUT_MS = 8000
+const DEFAULT_TOAST_MAX_QUEUE_SIZE = 8
 
 const TOAST_WORKER_SCRIPT = [
 	"$ErrorActionPreference = 'SilentlyContinue'",
@@ -543,6 +547,8 @@ const TOAST_WORKER_SCRIPT = [
 	"[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null",
 	"[Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] | Out-Null",
 	`$notifier = [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('${TOAST_APP_ID}')`,
+	"[Console]::Out.WriteLine('READY')",
+	"[Console]::Out.Flush()",
 	"while ($null -ne ($line = [Console]::In.ReadLine())) {",
 	"  try {",
 	"    $parts = $line.Split(' ')",
@@ -552,15 +558,201 @@ const TOAST_WORKER_SCRIPT = [
 	"    $doc.LoadXml('<toast><visual><binding template=\"ToastGeneric\"><text>' + $title + '</text><text>' + $body + '</text></binding></visual></toast>')",
 	"    $notifier.Show([Windows.UI.Notifications.ToastNotification]::new($doc))",
 	"  } catch {}",
+	"  [Console]::Out.WriteLine('SHOWN')",
+	"  [Console]::Out.Flush()",
 	"}",
 ].join("\n")
 
-let toastWorker: ChildProcess | undefined
+export interface ToastWorkerConnection {
+	writeLine: (line: string) => boolean
+	isAlive: () => boolean
+	dispose: () => void
+}
 
-function getToastWorker(): ChildProcess | undefined {
-	if (toastWorker && toastWorker.exitCode === null && !toastWorker.killed && toastWorker.stdin?.writable) {
-		return toastWorker
+export interface ToastWorkerCallbacks {
+	onReady: () => void
+	onAck: () => void
+	onExit: () => void
+}
+
+export interface WindowsToastQueueOptions {
+	spawnWorker: (callbacks: ToastWorkerCallbacks) => ToastWorkerConnection | undefined
+	isEnabled?: () => boolean
+	minIntervalMs?: number
+	ackTimeoutMs?: number
+	startupTimeoutMs?: number
+	maxQueueSize?: number
+}
+
+export function isAutomatedTestEnvironment(): boolean {
+	return Boolean(
+		process.env.VITEST || process.env.VITEST_WORKER_ID || process.env.JEST_WORKER_ID || process.env.NODE_ENV === "test",
+	)
+}
+
+export function sanitizeWindowsToastField(value: string, maxLength: number): string {
+	return value
+		.replace(/[`*#>]/g, "")
+		.replace(/(^|[\s([{"'])_+|_+([\s.,!?;:)\]}"']|$)/g, "$1$2")
+		.replace(/\s+/g, " ")
+		.trim()
+		.slice(0, maxLength)
+}
+
+export class WindowsToastQueue {
+	private readonly spawnWorker: WindowsToastQueueOptions["spawnWorker"]
+	private readonly isEnabled: () => boolean
+	private readonly minIntervalMs: number
+	private readonly ackTimeoutMs: number
+	private readonly startupTimeoutMs: number
+	private readonly maxQueueSize: number
+
+	private readonly queue: Array<{ key: string; line: string }> = []
+	private worker?: ToastWorkerConnection
+	private workerReady = false
+	private inFlight = false
+	private lastDispatchedAt = 0
+	private ackTimer?: ReturnType<typeof setTimeout>
+	private paceTimer?: ReturnType<typeof setTimeout>
+	private startupTimer?: ReturnType<typeof setTimeout>
+
+	constructor(options: WindowsToastQueueOptions) {
+		this.spawnWorker = options.spawnWorker
+		this.isEnabled = options.isEnabled ?? (() => process.platform === "win32" && !isAutomatedTestEnvironment())
+		this.minIntervalMs = Math.max(0, options.minIntervalMs ?? DEFAULT_TOAST_INTERVAL_MS)
+		this.ackTimeoutMs = Math.max(50, options.ackTimeoutMs ?? DEFAULT_TOAST_ACK_TIMEOUT_MS)
+		this.startupTimeoutMs = Math.max(100, options.startupTimeoutMs ?? DEFAULT_TOAST_STARTUP_TIMEOUT_MS)
+		this.maxQueueSize = Math.max(1, options.maxQueueSize ?? DEFAULT_TOAST_MAX_QUEUE_SIZE)
 	}
+
+	warmUp(): void {
+		if (!this.isEnabled()) {
+			return
+		}
+		if (this.worker?.isAlive()) {
+			return
+		}
+		this.workerReady = false
+		this.inFlight = false
+		this.clearTimer("ackTimer")
+		this.clearTimer("startupTimer")
+
+		const connection = this.spawnWorker({
+			onReady: () => {
+				if (this.worker !== connection) {
+					return
+				}
+				this.clearTimer("startupTimer")
+				this.workerReady = true
+				this.drain()
+			},
+			onAck: () => {
+				if (this.worker !== connection) {
+					return
+				}
+				this.handleAck()
+			},
+			onExit: () => {
+				if (this.worker !== connection) {
+					return
+				}
+				this.worker = undefined
+				this.workerReady = false
+				this.inFlight = false
+				this.clearTimer("ackTimer")
+				this.clearTimer("startupTimer")
+				if (this.queue.length > 0) {
+					this.warmUp()
+				}
+			},
+		})
+		if (!connection) {
+			return
+		}
+		this.worker = connection
+		this.startupTimer = setTimeout(() => {
+			this.startupTimer = undefined
+			if (this.worker === connection && !this.workerReady) {
+				this.workerReady = true
+				this.drain()
+			}
+		}, this.startupTimeoutMs)
+		this.startupTimer.unref?.()
+	}
+
+	enqueue(title: string, message: string): void {
+		if (!this.isEnabled()) {
+			return
+		}
+		const cleanTitle = sanitizeWindowsToastField(title, 80)
+		const cleanMessage = sanitizeWindowsToastField(message, 200)
+		if (!cleanTitle && !cleanMessage) {
+			return
+		}
+		const encode = (s: string) => Buffer.from(s, "utf8").toString("base64")
+		const key = `${cleanTitle}\0${cleanMessage}`
+		if (this.queue.some((item) => item.key === key)) {
+			return
+		}
+		while (this.queue.length >= this.maxQueueSize) {
+			this.queue.shift()
+		}
+		this.queue.push({ key, line: `${encode(cleanTitle)} ${encode(cleanMessage)}\n` })
+		this.warmUp()
+		this.drain()
+	}
+
+	private drain(): void {
+		if (this.inFlight || this.queue.length === 0 || !this.worker?.isAlive() || !this.workerReady) {
+			return
+		}
+		const elapsed = this.lastDispatchedAt === 0 ? this.minIntervalMs : Date.now() - this.lastDispatchedAt
+		const waitMs = Math.max(0, this.minIntervalMs - elapsed)
+		if (waitMs > 0) {
+			if (!this.paceTimer) {
+				this.paceTimer = setTimeout(() => {
+					this.paceTimer = undefined
+					this.drain()
+				}, waitMs)
+				this.paceTimer.unref?.()
+			}
+			return
+		}
+
+		const next = this.queue.shift()
+		if (!next) {
+			return
+		}
+		this.inFlight = true
+		this.lastDispatchedAt = Date.now()
+		this.ackTimer = setTimeout(() => this.handleAck(), this.ackTimeoutMs)
+		this.ackTimer.unref?.()
+
+		if (!this.worker.writeLine(next.line)) {
+			this.clearTimer("ackTimer")
+			this.inFlight = false
+			this.worker.dispose()
+		}
+	}
+
+	private handleAck(): void {
+		if (!this.inFlight) {
+			return
+		}
+		this.clearTimer("ackTimer")
+		this.inFlight = false
+		this.drain()
+	}
+
+	private clearTimer(field: "ackTimer" | "paceTimer" | "startupTimer"): void {
+		if (this[field] !== undefined) {
+			clearTimeout(this[field])
+			this[field] = undefined
+		}
+	}
+}
+
+function spawnPowerShellToastWorker(callbacks: ToastWorkerCallbacks): ToastWorkerConnection | undefined {
 	try {
 		const worker = spawn(
 			"powershell.exe",
@@ -572,49 +764,60 @@ function getToastWorker(): ChildProcess | undefined {
 				"-EncodedCommand",
 				Buffer.from(TOAST_WORKER_SCRIPT, "utf16le").toString("base64"),
 			],
-			{ windowsHide: true, stdio: ["pipe", "ignore", "ignore"] },
+			{ windowsHide: true, stdio: ["pipe", "pipe", "ignore"] },
 		)
-		worker.on("error", () => {
-			if (toastWorker === worker) {
-				toastWorker = undefined
+		let stdoutBuf = ""
+		worker.stdout?.setEncoding("utf8")
+		worker.stdout?.on("data", (chunk: string) => {
+			stdoutBuf += chunk
+			const lines = stdoutBuf.split(/\r?\n/)
+			stdoutBuf = lines.pop() ?? ""
+			for (const rawLine of lines) {
+				const signal = rawLine.trim()
+				if (signal === "READY") {
+					callbacks.onReady()
+				} else if (signal === "SHOWN") {
+					callbacks.onAck()
+				}
 			}
 		})
-		worker.on("exit", () => {
-			if (toastWorker === worker) {
-				toastWorker = undefined
-			}
-		})
+		worker.on("error", () => callbacks.onExit())
+		worker.on("exit", () => callbacks.onExit())
 		worker.stdin?.on("error", () => {})
 		worker.unref()
-		toastWorker = worker
-		return worker
+		return {
+			writeLine: (line: string) => {
+				if (worker.exitCode !== null || worker.killed || !worker.stdin?.writable) {
+					return false
+				}
+				return worker.stdin.write(line)
+			},
+			isAlive: () => worker.exitCode === null && !worker.killed && Boolean(worker.stdin?.writable),
+			dispose: () => {
+				try {
+					worker.stdin?.end()
+					worker.kill()
+				} catch {}
+			},
+		}
 	} catch (err) {
 		Logger.warn("[LocalAiOrchestrator] Failed to start toast worker:", err)
 		return undefined
 	}
 }
 
+const windowsToastQueue = new WindowsToastQueue({
+	spawnWorker: spawnPowerShellToastWorker,
+})
+
 /** Starts the notification worker ahead of time so the first toast is not delayed by a cold start. */
 function warmUpWindowsNotifications(): void {
-	if (process.platform === "win32") {
-		getToastWorker()
-	}
+	windowsToastQueue.warmUp()
 }
 
 function sendWindowsNotification(title: string, message: string): void {
-	if (process.platform !== "win32") {
-		return
-	}
 	try {
-		const clean = (s: string, max: number) =>
-			s
-				.replace(/[`*_#>]/g, "")
-				.replace(/\s+/g, " ")
-				.trim()
-				.slice(0, max)
-		const encode = (s: string) => Buffer.from(s, "utf8").toString("base64")
-		const worker = getToastWorker()
-		worker?.stdin?.write(`${encode(clean(title, 80))} ${encode(clean(message, 200))}\n`)
+		windowsToastQueue.enqueue(title, message)
 	} catch (err) {
 		Logger.warn("[LocalAiOrchestrator] Failed to show Windows notification:", err)
 	}

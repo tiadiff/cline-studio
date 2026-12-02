@@ -6,11 +6,127 @@ import {
 	doesPlanExplicitlyRequestActSwitch,
 	findDestructiveOperationInText,
 	isAffirmativeExecutionAnswer,
+	isAutomatedTestEnvironment,
 	isExplicitPlanExecutionConfirmation,
 	LocalAiOrchestratorCoordinator,
 	ORCHESTRATOR_AUTONOMOUS_CONTEXT_PREFIX,
 	ORCHESTRATOR_REVISION_PREFIX,
+	sanitizeWindowsToastField,
+	type ToastWorkerCallbacks,
+	WindowsToastQueue,
 } from "./local-ai-orchestrator-coordinator"
+
+describe("WindowsToastQueue sequential delivery & test suppression", () => {
+	it("suppresses desktop toast spawning automatically under Vitest / test environments", () => {
+		expect(isAutomatedTestEnvironment()).toBe(true)
+		const spawnWorker = vi.fn()
+		const queue = new WindowsToastQueue({ spawnWorker })
+		queue.warmUp()
+		queue.enqueue("AI Supervisor: Test", "Should not spawn powershell.exe in tests")
+		expect(spawnWorker).not.toHaveBeenCalled()
+	})
+
+	it("waits for READY before dispatching and spaces notifications strictly one at a time", async () => {
+		vi.useFakeTimers()
+		try {
+			let callbacks: ToastWorkerCallbacks | undefined
+			const written: Array<{ title: string; body: string }> = []
+			const decodeLine = (line: string) => {
+				const [tB64, bB64] = line.trim().split(" ")
+				return {
+					title: Buffer.from(tB64, "base64").toString("utf8"),
+					body: Buffer.from(bB64, "base64").toString("utf8"),
+				}
+			}
+			const queue = new WindowsToastQueue({
+				isEnabled: () => true,
+				minIntervalMs: 4500,
+				ackTimeoutMs: 2500,
+				spawnWorker: (cbs) => {
+					callbacks = cbs
+					return {
+						writeLine: (line) => {
+							written.push(decodeLine(line))
+							return true
+						},
+						isAlive: () => true,
+						dispose: vi.fn(),
+					}
+				},
+			})
+
+			// Burst of 3 notifications while PowerShell is cold-starting must buffer cleanly instead of dumping together
+			queue.enqueue("Toast 1", "First message")
+			queue.enqueue("Toast 2", "Second message")
+			queue.enqueue("Toast 3", "Third message")
+			expect(written).toHaveLength(0)
+
+			// Once READY arrives, only Toast 1 is shown
+			callbacks?.onReady()
+			expect(written).toEqual([{ title: "Toast 1", body: "First message" }])
+
+			// Even after immediate SHOWN ack, Toast 2 waits for the 4500ms cooldown
+			callbacks?.onAck()
+			expect(written).toHaveLength(1)
+
+			await vi.advanceTimersByTimeAsync(4499)
+			expect(written).toHaveLength(1)
+
+			await vi.advanceTimersByTimeAsync(1)
+			expect(written).toHaveLength(2)
+			expect(written[1]).toEqual({ title: "Toast 2", body: "Second message" })
+
+			// Without SHOWN ack, Toast 3 waits until ackTimeout (2500ms), then delivers after cooldown (4500ms)
+			await vi.advanceTimersByTimeAsync(4500)
+			expect(written).toHaveLength(3)
+			expect(written[2]).toEqual({ title: "Toast 3", body: "Third message" })
+		} finally {
+			vi.useRealTimers()
+		}
+	})
+
+	it("preserves identifier underscores, deduplicates identical queued toasts, and bounds backlog", async () => {
+		expect(sanitizeWindowsToastField("Built `shader_profiler` *wrapper* _hint_ #1", 80)).toBe(
+			"Built shader_profiler wrapper hint 1",
+		)
+
+		vi.useFakeTimers()
+		try {
+			let callbacks: ToastWorkerCallbacks | undefined
+			const written: string[] = []
+			const queue = new WindowsToastQueue({
+				isEnabled: () => true,
+				minIntervalMs: 1000,
+				maxQueueSize: 2,
+				spawnWorker: (cbs) => {
+					callbacks = cbs
+					return {
+						writeLine: (line) => {
+							const [tB64] = line.trim().split(" ")
+							written.push(Buffer.from(tB64, "base64").toString("utf8"))
+							return true
+						},
+						isAlive: () => true,
+						dispose: vi.fn(),
+					}
+				},
+			})
+
+			queue.enqueue("Oldest", "1")
+			queue.enqueue("Kept", "2")
+			queue.enqueue("Kept", "2") // duplicate ignored
+			queue.enqueue("Newest", "3") // evicts "Oldest"
+
+			callbacks?.onReady()
+			expect(written).toEqual(["Kept"])
+			callbacks?.onAck()
+			await vi.advanceTimersByTimeAsync(1000)
+			expect(written).toEqual(["Kept", "Newest"])
+		} finally {
+			vi.useRealTimers()
+		}
+	})
+})
 
 describe("LocalAiOrchestratorCoordinator", () => {
 	let emittedMessages: ClineMessage[]
