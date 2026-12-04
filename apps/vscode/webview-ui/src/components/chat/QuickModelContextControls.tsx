@@ -106,6 +106,38 @@ function inferContextWindowFromModelId(modelId: string): number | undefined {
 	return undefined
 }
 
+function isLocalEndpointUrl(url: string): boolean {
+	return /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(?::|\/|$)/i.test(url.trim())
+}
+
+function findBestLiveModelMatch(staleId: string, liveModels: string[]): string {
+	if (liveModels.length === 0) {
+		return ""
+	}
+	const normalizeTokens = (id: string) =>
+		id
+			.toLowerCase()
+			.split(/[^a-z0-9.]+/)
+			.filter((t) => t.length > 0 && !/^\d+toks$/.test(t) && !/^\d+k$/.test(t))
+	const staleTokens = new Set(normalizeTokens(staleId))
+	let bestId = liveModels[0]
+	let bestScore = -1
+	for (const candidate of liveModels) {
+		const candTokens = normalizeTokens(candidate)
+		let overlap = 0
+		for (const t of candTokens) {
+			if (staleTokens.has(t)) {
+				overlap += 1
+			}
+		}
+		if (overlap > bestScore) {
+			bestScore = overlap
+			bestId = candidate
+		}
+	}
+	return bestId
+}
+
 interface QuickModelContextControlsProps {
 	mode: Mode
 	cloudActOnly: boolean
@@ -144,6 +176,7 @@ export const QuickModelContextControls: React.FC<QuickModelContextControlsProps>
 	const manualCtxByKeyRef = useRef<Map<string, number>>(new Map())
 	const pendingModelCtxSyncRef = useRef<{ modelId: string; mode: Mode; ctx: number } | null>(null)
 	const autoSyncedModelKeyRef = useRef<string>("")
+	const reconciledStaleKeyRef = useRef<string>("")
 
 	const isStreamingTurn = useMemo(() => {
 		if (turnState !== undefined) {
@@ -201,6 +234,7 @@ export const QuickModelContextControls: React.FC<QuickModelContextControlsProps>
 	const supportsDynamicFetch = isOpenAiCompat || isOllama || isLmStudio
 
 	const effectiveOpenAiBaseUrl = config?.baseUrl || apiConfiguration?.openAiBaseUrl || "http://127.0.0.1:8080/v1"
+	const isLocalOpenAiCompat = isOpenAiCompat && isLocalEndpointUrl(effectiveOpenAiBaseUrl)
 	const effectiveDynamicBaseUrl = isOpenAiCompat
 		? effectiveOpenAiBaseUrl
 		: isOllama
@@ -356,18 +390,43 @@ export const QuickModelContextControls: React.FC<QuickModelContextControlsProps>
 		}
 	}, [supportsDynamicFetch, cloudActOnly, dynamicModels.length, fetchDynamicModels])
 
+	const cleanDynamicModels = useMemo(() => {
+		const out: string[] = []
+		const seen = new Set<string>()
+		for (const raw of dynamicModels) {
+			const id = raw?.trim()
+			if (!id || (isOpenAiCompat && id === "gpt-4o") || seen.has(id)) {
+				continue
+			}
+			seen.add(id)
+			out.push(id)
+		}
+		return out
+	}, [dynamicModels, isOpenAiCompat])
+
+	const isStaleLocalSelection =
+		isLocalOpenAiCompat &&
+		cleanDynamicModels.length > 0 &&
+		Boolean(selectedModelId) &&
+		!cleanDynamicModels.includes(selectedModelId)
+
+	const effectiveSelectedModelId = useMemo(() => {
+		if (isStaleLocalSelection && selectedModelId) {
+			return findBestLiveModelMatch(selectedModelId, cleanDynamicModels)
+		}
+		return selectedModelId || ""
+	}, [isStaleLocalSelection, selectedModelId, cleanDynamicModels])
+
 	const modelOptions = useMemo(() => {
 		const set = new Set<string>()
 		if (isOpenAiCompat) {
-			if (selectedModelId && selectedModelId !== "gpt-4o") {
-				set.add(selectedModelId)
+			if (effectiveSelectedModelId && effectiveSelectedModelId !== "gpt-4o") {
+				set.add(effectiveSelectedModelId)
 			}
-			for (const id of dynamicModels) {
-				if (id?.trim() && id.trim() !== "gpt-4o") {
-					set.add(id.trim())
-				}
+			for (const id of cleanDynamicModels) {
+				set.add(id)
 			}
-			if (dynamicModels.length === 0) {
+			if (cleanDynamicModels.length === 0) {
 				for (const id of Object.keys(catalogModels)) {
 					if (id?.trim() && id.trim() !== "gpt-4o") {
 						set.add(id.trim())
@@ -378,10 +437,8 @@ export const QuickModelContextControls: React.FC<QuickModelContextControlsProps>
 			if (selectedModelId) {
 				set.add(selectedModelId)
 			}
-			for (const id of dynamicModels) {
-				if (id?.trim()) {
-					set.add(id.trim())
-				}
+			for (const id of cleanDynamicModels) {
+				set.add(id)
 			}
 			for (const id of Object.keys(catalogModels)) {
 				if (id?.trim()) {
@@ -390,7 +447,7 @@ export const QuickModelContextControls: React.FC<QuickModelContextControlsProps>
 			}
 		}
 		return Array.from(set)
-	}, [isOpenAiCompat, selectedModelId, dynamicModels, catalogModels])
+	}, [isOpenAiCompat, effectiveSelectedModelId, selectedModelId, cleanDynamicModels, catalogModels])
 
 	const committedSelection = mode === "plan" ? config?.planSelection : config?.actSelection
 	const currentOverrides = useMemo(() => {
@@ -609,6 +666,90 @@ export const QuickModelContextControls: React.FC<QuickModelContextControlsProps>
 		persistContextWindowToBackend,
 	])
 
+	// Auto-reconcile stale saved local model IDs (e.g. after renaming models in models.ini)
+	// so renamed/removed IDs never remain as duplicate ghost entries in the dropdown.
+	useEffect(() => {
+		if (
+			!showModelSection ||
+			cloudActOnly ||
+			!isLocalOpenAiCompat ||
+			cleanDynamicModels.length === 0 ||
+			isGeneratingOrThinking
+		) {
+			return
+		}
+		const planId = apiConfiguration?.planModeOpenAiModelId?.trim() || ""
+		const actId = apiConfiguration?.actModeOpenAiModelId?.trim() || ""
+		const stalePlan = Boolean(planId) && !cleanDynamicModels.includes(planId)
+		const staleAct = Boolean(actId) && !cleanDynamicModels.includes(actId)
+		if (!isStaleLocalSelection && !stalePlan && !staleAct) {
+			return
+		}
+		const reconcileKey = `${mode}:${selectedModelId || ""}:${planId}:${actId}:${cleanDynamicModels.join("|")}`
+		if (reconciledStaleKeyRef.current === reconcileKey) {
+			return
+		}
+		reconciledStaleKeyRef.current = reconcileKey
+
+		void (async () => {
+			try {
+				if (isStaleLocalSelection && effectiveSelectedModelId) {
+					const inferredCtx = inferContextWindowFromModelId(effectiveSelectedModelId)
+					const catalogCtx = catalogModels[effectiveSelectedModelId]?.contextWindow
+					const targetCtx = inferredCtx ?? catalogCtx ?? activeContextWindow
+					const { contextWindow: _prevCtx, ...restOverrides } = currentOverrides
+					await write({ contextWindow: targetCtx })
+					await commitForTargetModes(effectiveSelectedModelId, { ...restOverrides, contextWindow: targetCtx })
+					await handleModeFieldChange(
+						{ plan: "planModeOpenAiModelId", act: "actModeOpenAiModelId" },
+						effectiveSelectedModelId,
+						mode,
+					)
+				}
+				if (stalePlan && planId !== selectedModelId) {
+					const nextPlan = findBestLiveModelMatch(planId, cleanDynamicModels)
+					if (nextPlan) {
+						await handleModeFieldChange(
+							{ plan: "planModeOpenAiModelId", act: "actModeOpenAiModelId" },
+							nextPlan,
+							"plan",
+						)
+					}
+				}
+				if (staleAct && actId !== selectedModelId) {
+					const nextAct = findBestLiveModelMatch(actId, cleanDynamicModels)
+					if (nextAct) {
+						await handleModeFieldChange(
+							{ plan: "planModeOpenAiModelId", act: "actModeOpenAiModelId" },
+							nextAct,
+							"act",
+						)
+					}
+				}
+			} catch (err) {
+				console.error("Failed to auto-reconcile stale local model ID:", err)
+			}
+		})()
+	}, [
+		showModelSection,
+		cloudActOnly,
+		isLocalOpenAiCompat,
+		cleanDynamicModels,
+		isGeneratingOrThinking,
+		isStaleLocalSelection,
+		effectiveSelectedModelId,
+		selectedModelId,
+		apiConfiguration?.planModeOpenAiModelId,
+		apiConfiguration?.actModeOpenAiModelId,
+		mode,
+		catalogModels,
+		activeContextWindow,
+		currentOverrides,
+		write,
+		commitForTargetModes,
+		handleModeFieldChange,
+	])
+
 	const handleModelSelect = useCallback(
 		async (e: React.ChangeEvent<HTMLSelectElement>) => {
 			const nextModelId = e.target.value.trim()
@@ -744,7 +885,7 @@ export const QuickModelContextControls: React.FC<QuickModelContextControlsProps>
 					{/* Inline Model Select */}
 					<Tooltip>
 						<TooltipContent side="top">
-							Cambia modello ({selectedProvider}) — {selectedModelId || "nessun modello"}
+							Cambia modello ({selectedProvider}) — {effectiveSelectedModelId || "nessun modello"}
 							{isGeneratingOrThinking ? " (non modificabile durante la generazione)" : ""}
 						</TooltipContent>
 						<TooltipTrigger asChild>
@@ -757,7 +898,7 @@ export const QuickModelContextControls: React.FC<QuickModelContextControlsProps>
 								onFocus={handleModelSelectInteract}
 								onMouseDown={handleModelSelectInteract}
 								style={{ colorScheme: "dark" }}
-								value={selectedModelId || ""}>
+								value={effectiveSelectedModelId}>
 								{modelOptions.length === 0 && <option value="">Nessun modello...</option>}
 								{modelOptions.map((id) => (
 									<option className="bg-[#151618] text-[#eceef0]" key={id} value={id}>

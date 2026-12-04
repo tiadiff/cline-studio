@@ -143,6 +143,30 @@ describe("QuickModelContextControls", () => {
 		expect(options).toContain("Model-B")
 	})
 
+	it("drops stale saved local model IDs and auto-migrates to the best live match from /v1/models", async () => {
+		mocks.useNormalizedApiConfiguration.mockReturnValue({
+			selectedProvider: "openai",
+			selectedModelId: "Inkling-2-Mini-26B-32K-50toks",
+			selectedModelInfo: { contextWindow: 32768 },
+		})
+		mocks.refreshOpenAiModels.mockResolvedValueOnce({
+			values: [
+				"Gemma4-12B-Q5_K_M-Agentic-v2-10K-47toks",
+				"Inkling-2-Mini-26B-Q2_K_XL-VL-32K-50toks",
+				"TwIL-8B-Q4_K_M-Reasoning-96K-80toks",
+			],
+		})
+
+		render(<QuickModelContextControls cloudActOnly={false} mode="plan" onOpenApiSettings={vi.fn()} section="model" />)
+		await act(async () => {})
+
+		const select = screen.getByTestId("quick-model-select") as HTMLSelectElement
+		const options = Array.from(select.querySelectorAll("option")).map((o) => o.value)
+		expect(options).not.toContain("Inkling-2-Mini-26B-32K-50toks")
+		expect(options[0]).toBe("Inkling-2-Mini-26B-Q2_K_XL-VL-32K-50toks")
+		expect(select.value).toBe("Inkling-2-Mini-26B-Q2_K_XL-VL-32K-50toks")
+	})
+
 	it("does not fetch dynamic models for section='controls'", async () => {
 		mocks.refreshOpenAiModels.mockResolvedValue({ values: ["Model-A"] })
 
