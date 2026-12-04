@@ -126,15 +126,15 @@ export interface LocalAiOrchestratorOptions {
 }
 
 export const ORCHESTRATOR_MODEL_PRIORITY: readonly string[] = [
-	"TwIL-8B-Reasoning-96K-80toks",
-	"Qwen3.6-27B-CoderX-48K-115toks",
-	"Qwen3.6-35B-Coding-Avanzato-60toks",
-	"Inkling-2-Mini-26B-32K-50toks",
-	"Ternary-Bonsai-2-27B-48K-45toks",
-	"Qwen3.6-27B-CoderX-32K-125toks",
-	"Gemma4-12B-Agentic-47toks",
-	"Nemotron-4B-Coding-Veloce-72toks",
-	"Qwen3.8-27B-Ragionamento-6toks",
+	"TwIL-8B-Q4_K_M-Reasoning-96K-80toks",
+	"Qwen3.6-27B-A3B-Q2_K_L-VL-CoderX-48K-115toks",
+	"Qwen3.6-27B-A3B-Q2_K_L-VL-CoderX-256K-80toks",
+	"Qwen3.6-35B-A3B-Q4_K_M-VL-Coding-42K-60toks",
+	"Inkling-2-Mini-26B-Q2_K_XL-VL-32K-50toks",
+	"Ternary-Bonsai-2-27B-Q2_0-VL-48K-45toks",
+	"Gemma4-12B-Q5_K_M-Agentic-v2-10K-47toks",
+	"Nemotron3.5-E4B-Q8_0-Bolt-Coding-16K-72toks",
+	"Qwen3.8-27B-IQ2_M-Ragionamento-16K-33toks",
 ]
 
 export const ORCHESTRATOR_REVISION_PREFIX = "[ORCHESTRATOR PLAN FEEDBACK]"

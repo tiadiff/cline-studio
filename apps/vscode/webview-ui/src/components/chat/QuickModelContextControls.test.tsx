@@ -69,7 +69,7 @@ describe("QuickModelContextControls", () => {
 		})
 		mocks.useNormalizedApiConfiguration.mockReturnValue({
 			selectedProvider: "openai",
-			selectedModelId: "Qwen3.6-27B-CoderX-48K-115toks",
+			selectedModelId: "Qwen3.6-27B-A3B-Q2_K_L-VL-CoderX-48K-115toks",
 			selectedModelInfo: { contextWindow: 49152 },
 		})
 		mocks.useProviderConfig.mockReturnValue({
@@ -93,9 +93,13 @@ describe("QuickModelContextControls", () => {
 	})
 
 	it("retries automatically when initial model fetch fails and populates all models once server comes up", async () => {
-		mocks.refreshOpenAiModels
-			.mockResolvedValueOnce({ values: [] })
-			.mockResolvedValueOnce({ values: ["Gemma4-12B-Agentic-47toks", "Qwen3.6-27B-CoderX-48K-115toks", "TwIL-8B-Reasoning-96K-80toks"] })
+		mocks.refreshOpenAiModels.mockResolvedValueOnce({ values: [] }).mockResolvedValueOnce({
+			values: [
+				"Gemma4-12B-Q5_K_M-Agentic-v2-10K-47toks",
+				"Qwen3.6-27B-A3B-Q2_K_L-VL-CoderX-48K-115toks",
+				"TwIL-8B-Q4_K_M-Reasoning-96K-80toks",
+			],
+		})
 
 		render(<QuickModelContextControls cloudActOnly={false} mode="act" onOpenApiSettings={vi.fn()} section="model" />)
 		await act(async () => {})
@@ -109,7 +113,11 @@ describe("QuickModelContextControls", () => {
 
 		expect(mocks.refreshOpenAiModels).toHaveBeenCalledTimes(2)
 		const options = Array.from(select.querySelectorAll("option")).map((o) => o.value)
-		expect(options).toEqual(["Qwen3.6-27B-CoderX-48K-115toks", "Gemma4-12B-Agentic-47toks", "TwIL-8B-Reasoning-96K-80toks"])
+		expect(options).toEqual([
+			"Qwen3.6-27B-A3B-Q2_K_L-VL-CoderX-48K-115toks",
+			"Gemma4-12B-Q5_K_M-Agentic-v2-10K-47toks",
+			"TwIL-8B-Q4_K_M-Reasoning-96K-80toks",
+		])
 	})
 
 	it("refreshes empty model list when user interacts with the dropdown", async () => {

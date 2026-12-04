@@ -5,7 +5,7 @@ import { useExtensionState } from "@/context/ExtensionStateContext"
 
 const DEFAULT_ORCHESTRATOR_STATE: OrchestratorUiState = {
 	enabled: false,
-	modelId: "Qwen3.6-35B-Coding-Avanzato-60toks",
+	modelId: "Qwen3.6-35B-A3B-Q4_K_M-VL-Coding-42K-60toks",
 	status: "idle",
 	revisionCount: 0,
 	maxRevisions: 3,
@@ -16,9 +16,7 @@ const DEFAULT_ORCHESTRATOR_STATE: OrchestratorUiState = {
  */
 export function useOrchestratorState() {
 	const { orchestratorState: extOrchestratorState } = useExtensionState()
-	const [localState, setLocalState] = useState<OrchestratorUiState>(
-		extOrchestratorState ?? DEFAULT_ORCHESTRATOR_STATE,
-	)
+	const [localState, setLocalState] = useState<OrchestratorUiState>(extOrchestratorState ?? DEFAULT_ORCHESTRATOR_STATE)
 
 	useEffect(() => {
 		if (extOrchestratorState) {

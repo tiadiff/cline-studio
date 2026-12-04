@@ -159,8 +159,8 @@ describe("LocalAiOrchestratorCoordinator", () => {
 		currentSessionId = "test-session"
 		isRunning = false
 		clineMessages = []
-		planModelId = "Qwen3.6-27B-CoderX-48K-115toks"
-		actModelId = "Qwen3.6-27B-CoderX-32K-125toks"
+		planModelId = "Qwen3.6-27B-A3B-Q2_K_L-VL-CoderX-48K-115toks"
+		actModelId = "Qwen3.6-27B-A3B-Q2_K_L-VL-CoderX-256K-80toks"
 	})
 
 	describe("Plan-to-Act ask_question handoff & HTTP 500 failed-to-load recovery", () => {
@@ -213,7 +213,7 @@ describe("LocalAiOrchestratorCoordinator", () => {
 				if (urlStr.includes("/_localai/status")) {
 					return new Response(
 						JSON.stringify({
-							loadedModels: ["Qwen3.6-27B-CoderX-48K-115toks"],
+							loadedModels: ["Qwen3.6-27B-A3B-Q2_K_L-VL-CoderX-48K-115toks"],
 							modelVramBytes: {},
 						}),
 						{ status: 200 },
@@ -357,7 +357,9 @@ describe("LocalAiOrchestratorCoordinator", () => {
 						{ status: 200 },
 					)
 				}
-				return new Response(JSON.stringify({ data: [{ id: "Qwen3.6-35B-Coding-Avanzato-60toks" }] }), { status: 200 })
+				return new Response(JSON.stringify({ data: [{ id: "Qwen3.6-35B-A3B-Q4_K_M-VL-Coding-42K-60toks" }] }), {
+					status: 200,
+				})
 			}) as unknown as typeof fetch
 
 			try {
@@ -416,30 +418,30 @@ describe("LocalAiOrchestratorCoordinator", () => {
 
 	it("selects the best orchestrator model that is neither the Plan Mode nor the Act Mode default model", () => {
 		const coordinator = createCoordinator()
-		// Plan is Qwen3.6-27B-CoderX-48K-115toks, Act is Qwen3.6-27B-CoderX-32K-125toks
+		// Plan is Qwen3.6-27B-A3B-Q2_K_L-VL-CoderX-48K-115toks, Act is Qwen3.6-27B-A3B-Q2_K_L-VL-CoderX-256K-80toks
 		const chosen = coordinator.resolveOrchestratorModelIdSync([
-			"Gemma4-12B-Agentic-47toks",
-			"Qwen3.6-35B-Coding-Avanzato-60toks",
-			"Inkling-2-Mini-26B-32K-50toks",
-			"Qwen3.6-27B-CoderX-48K-115toks",
-			"Qwen3.6-27B-CoderX-32K-125toks",
+			"Gemma4-12B-Q5_K_M-Agentic-v2-10K-47toks",
+			"Qwen3.6-35B-A3B-Q4_K_M-VL-Coding-42K-60toks",
+			"Inkling-2-Mini-26B-Q2_K_XL-VL-32K-50toks",
+			"Qwen3.6-27B-A3B-Q2_K_L-VL-CoderX-48K-115toks",
+			"Qwen3.6-27B-A3B-Q2_K_L-VL-CoderX-256K-80toks",
 		])
-		expect(chosen).toBe("Qwen3.6-35B-Coding-Avanzato-60toks")
+		expect(chosen).toBe("Qwen3.6-35B-A3B-Q4_K_M-VL-Coding-42K-60toks")
 		expect(chosen).not.toBe(planModelId)
 		expect(chosen).not.toBe(actModelId)
 
-		// If the user switches Plan Mode to Qwen3.6-35B-Coding-Avanzato-60toks,
-		// the orchestrator automatically shifts to Inkling-2-Mini-26B-32K-50toks!
-		planModelId = "Qwen3.6-35B-Coding-Avanzato-60toks"
-		actModelId = "Qwen3.6-27B-CoderX-48K-115toks"
+		// If the user switches Plan Mode to Qwen3.6-35B-A3B-Q4_K_M-VL-Coding-42K-60toks,
+		// the orchestrator automatically shifts to Inkling-2-Mini-26B-Q2_K_XL-VL-32K-50toks!
+		planModelId = "Qwen3.6-35B-A3B-Q4_K_M-VL-Coding-42K-60toks"
+		actModelId = "Qwen3.6-27B-A3B-Q2_K_L-VL-CoderX-48K-115toks"
 		const chosen2 = coordinator.resolveOrchestratorModelIdSync([
-			"Gemma4-12B-Agentic-47toks",
-			"Qwen3.6-35B-Coding-Avanzato-60toks",
-			"Inkling-2-Mini-26B-32K-50toks",
-			"Qwen3.6-27B-CoderX-48K-115toks",
-			"TwIL-8B-Reasoning-96K-80toks",
+			"Gemma4-12B-Q5_K_M-Agentic-v2-10K-47toks",
+			"Qwen3.6-35B-A3B-Q4_K_M-VL-Coding-42K-60toks",
+			"Inkling-2-Mini-26B-Q2_K_XL-VL-32K-50toks",
+			"Qwen3.6-27B-A3B-Q2_K_L-VL-CoderX-48K-115toks",
+			"TwIL-8B-Q4_K_M-Reasoning-96K-80toks",
 		])
-		expect(chosen2).toBe("TwIL-8B-Reasoning-96K-80toks")
+		expect(chosen2).toBe("TwIL-8B-Q4_K_M-Reasoning-96K-80toks")
 		expect(chosen2).not.toBe(planModelId)
 		expect(chosen2).not.toBe(actModelId)
 	})
@@ -450,7 +452,10 @@ describe("LocalAiOrchestratorCoordinator", () => {
 				return {
 					ok: true,
 					json: async () => ({
-						data: [{ id: "Qwen3.6-35B-Coding-Avanzato-60toks" }, { id: "Qwen3.6-27B-CoderX-48K-115toks" }],
+						data: [
+							{ id: "Qwen3.6-35B-A3B-Q4_K_M-VL-Coding-42K-60toks" },
+							{ id: "Qwen3.6-27B-A3B-Q2_K_L-VL-CoderX-48K-115toks" },
+						],
 					}),
 				}
 			}
@@ -514,7 +519,7 @@ describe("LocalAiOrchestratorCoordinator", () => {
 					}),
 				}
 			}
-			return { ok: true, json: async () => ({ data: [{ id: "Qwen3.6-35B-Coding-Avanzato-60toks" }] }) }
+			return { ok: true, json: async () => ({ data: [{ id: "Qwen3.6-35B-A3B-Q4_K_M-VL-Coding-42K-60toks" }] }) }
 		}) as any
 
 		const coordinator = createCoordinator(true)
@@ -562,7 +567,7 @@ describe("LocalAiOrchestratorCoordinator", () => {
 					}),
 				}
 			}
-			return { ok: true, json: async () => ({ data: [{ id: "Qwen3.6-35B-Coding-Avanzato-60toks" }] }) }
+			return { ok: true, json: async () => ({ data: [{ id: "Qwen3.6-35B-A3B-Q4_K_M-VL-Coding-42K-60toks" }] }) }
 		}) as any
 
 		const coordinator = createCoordinator(true)
@@ -611,7 +616,7 @@ describe("LocalAiOrchestratorCoordinator", () => {
 					}),
 				}
 			}
-			return { ok: true, json: async () => ({ data: [{ id: "Qwen3.6-35B-Coding-Avanzato-60toks" }] }) }
+			return { ok: true, json: async () => ({ data: [{ id: "Qwen3.6-35B-A3B-Q4_K_M-VL-Coding-42K-60toks" }] }) }
 		}) as any
 
 		const coordinator = createCoordinator(true)
@@ -662,7 +667,7 @@ describe("LocalAiOrchestratorCoordinator", () => {
 					}),
 				}
 			}
-			return { ok: true, json: async () => ({ data: [{ id: "Qwen3.6-35B-Coding-Avanzato-60toks" }] }) }
+			return { ok: true, json: async () => ({ data: [{ id: "Qwen3.6-35B-A3B-Q4_K_M-VL-Coding-42K-60toks" }] }) }
 		}) as any
 
 		const coordinator = createCoordinator(true)
@@ -712,7 +717,7 @@ describe("LocalAiOrchestratorCoordinator", () => {
 					}),
 				}
 			}
-			return { ok: true, json: async () => ({ data: [{ id: "Qwen3.6-35B-Coding-Avanzato-60toks" }] }) }
+			return { ok: true, json: async () => ({ data: [{ id: "Qwen3.6-35B-A3B-Q4_K_M-VL-Coding-42K-60toks" }] }) }
 		}) as any
 
 		const coordinator = createCoordinator(true)
@@ -755,7 +760,7 @@ describe("LocalAiOrchestratorCoordinator", () => {
 			if (u.endsWith("/models")) {
 				return {
 					ok: true,
-					json: async () => ({ data: [{ id: "Qwen3.6-35B-Coding-Avanzato-60toks" }] }),
+					json: async () => ({ data: [{ id: "Qwen3.6-35B-A3B-Q4_K_M-VL-Coding-42K-60toks" }] }),
 				}
 			}
 			if (u.endsWith("/chat/completions")) {
@@ -938,7 +943,7 @@ describe("LocalAiOrchestratorCoordinator", () => {
 					}),
 				}
 			}
-			return { ok: true, json: async () => ({ data: [{ id: "Qwen3.6-35B-Coding-Avanzato-60toks" }] }) }
+			return { ok: true, json: async () => ({ data: [{ id: "Qwen3.6-35B-A3B-Q4_K_M-VL-Coding-42K-60toks" }] }) }
 		}) as any
 
 		// Case 1: User toggles Orchestrator OFF during handoff delay
@@ -998,7 +1003,7 @@ describe("LocalAiOrchestratorCoordinator", () => {
 					}),
 				}
 			}
-			return { ok: true, json: async () => ({ data: [{ id: "Qwen3.6-35B-Coding-Avanzato-60toks" }] }) }
+			return { ok: true, json: async () => ({ data: [{ id: "Qwen3.6-35B-A3B-Q4_K_M-VL-Coding-42K-60toks" }] }) }
 		}) as any
 
 		const coordinator = createCoordinator(true)
@@ -1021,7 +1026,7 @@ describe("LocalAiOrchestratorCoordinator", () => {
 			if (String(url).endsWith("/chat/completions")) {
 				return { ok: false, status: 500, text: async () => "Gateway down" }
 			}
-			return { ok: true, json: async () => ({ data: [{ id: "Qwen3.6-35B-Coding-Avanzato-60toks" }] }) }
+			return { ok: true, json: async () => ({ data: [{ id: "Qwen3.6-35B-A3B-Q4_K_M-VL-Coding-42K-60toks" }] }) }
 		}) as any
 
 		clineMessages = [
@@ -1056,7 +1061,7 @@ describe("LocalAiOrchestratorCoordinator", () => {
 	})
 
 	it("polls /_localai/status until VRAM is genuinely empty before and after Supervisor swap, and skips bare 'resume' swaps", async () => {
-		let loadedModels = ["TwIL-8B-Reasoning-96K-80toks"]
+		let loadedModels = ["TwIL-8B-Q4_K_M-Reasoning-96K-80toks"]
 		let statusPolls = 0
 		let freeVramCalls = 0
 
@@ -1081,13 +1086,16 @@ describe("LocalAiOrchestratorCoordinator", () => {
 				return {
 					ok: true,
 					json: async () => ({
-						data: [{ id: "Qwen3.6-35B-Coding-Avanzato-60toks" }, { id: "TwIL-8B-Reasoning-96K-80toks" }],
+						data: [
+							{ id: "Qwen3.6-35B-A3B-Q4_K_M-VL-Coding-42K-60toks" },
+							{ id: "TwIL-8B-Q4_K_M-Reasoning-96K-80toks" },
+						],
 					}),
 				}
 			}
 			if (u.endsWith("/chat/completions")) {
 				// Supervisor model is now loaded in VRAM during generation
-				loadedModels = ["Qwen3.6-35B-Coding-Avanzato-60toks"]
+				loadedModels = ["Qwen3.6-35B-A3B-Q4_K_M-VL-Coding-42K-60toks"]
 				statusPolls = 0
 				return {
 					ok: true,
@@ -1112,8 +1120,8 @@ describe("LocalAiOrchestratorCoordinator", () => {
 			return { ok: true, json: async () => ({ ok: true }) }
 		}) as any
 
-		planModelId = "TwIL-8B-Reasoning-96K-80toks"
-		actModelId = "Qwen3.6-27B-CoderX-48K-115toks"
+		planModelId = "TwIL-8B-Q4_K_M-Reasoning-96K-80toks"
+		actModelId = "Qwen3.6-27B-A3B-Q2_K_L-VL-CoderX-48K-115toks"
 		const coordinator = createCoordinator(true)
 
 		// 1. Bare "resume" must bypass Supervisor LLM swap completely
@@ -1155,7 +1163,7 @@ describe("LocalAiOrchestratorCoordinator", () => {
 		globalThis.fetch = vi.fn(async (url: string | URL) => {
 			const u = String(url)
 			if (u.endsWith("/models")) {
-				return { ok: true, json: async () => ({ data: [{ id: "Qwen3.6-35B-Coding-Avanzato-60toks" }] }) }
+				return { ok: true, json: async () => ({ data: [{ id: "Qwen3.6-35B-A3B-Q4_K_M-VL-Coding-42K-60toks" }] }) }
 			}
 			if (u.endsWith("/chat/completions")) {
 				return {
@@ -1194,8 +1202,8 @@ describe("LocalAiOrchestratorCoordinator", () => {
 		const coordinator = new LocalAiOrchestratorCoordinator({
 			initialEnabled: true,
 			getApiConfiguration: () => ({
-				planModeOpenAiModelId: "TwIL-8B-Reasoning-96K-80toks",
-				actModeOpenAiModelId: "Qwen3.6-27B-CoderX-48K-115toks",
+				planModeOpenAiModelId: "TwIL-8B-Q4_K_M-Reasoning-96K-80toks",
+				actModeOpenAiModelId: "Qwen3.6-27B-A3B-Q2_K_L-VL-CoderX-48K-115toks",
 			}),
 			getCurrentMode: () => "act",
 			setModeToPlan: vi.fn(async () => {}),

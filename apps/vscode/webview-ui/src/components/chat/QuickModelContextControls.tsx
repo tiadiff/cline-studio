@@ -54,10 +54,7 @@ const REASONING_EFFORT_LABELS: Record<OpenaiReasoningEffort, string> = {
 	xhigh: "Max",
 }
 
-const VERDICT_META: Record<
-	OrchestratorVerdictType,
-	{ label: string; tone: "positive" | "warning" | "danger" }
-> = {
+const VERDICT_META: Record<OrchestratorVerdictType, { label: string; tone: "positive" | "warning" | "danger" }> = {
 	prompt_ready: { label: "Specifica Prompt Pronta", tone: "positive" },
 	approved: { label: "Plan Approvato", tone: "positive" },
 	info_approved: { label: "Risposta Validata", tone: "positive" },
@@ -89,7 +86,7 @@ function formatCtxLabel(val: number): string {
 
 /**
  * Infer context window from model ID naming conventions such as:
- * "TwIL-8B-Reasoning-96K-80toks" -> 98304, "Qwen3.6-27B-CoderX-48K-115toks" -> 49152, "qwen:32k" -> 32768.
+ * "TwIL-8B-Q4_K_M-Reasoning-96K-80toks" -> 98304, "Qwen3.6-27B-A3B-Q2_K_L-VL-CoderX-48K-115toks" -> 49152, "qwen:32k" -> 32768.
  */
 function inferContextWindowFromModelId(modelId: string): number | undefined {
 	const kMatch = modelId.match(/(?:^|[-_:/\s(])(\d+)k(?:[-_:/\s)]|$)/i)
@@ -502,10 +499,9 @@ export const QuickModelContextControls: React.FC<QuickModelContextControlsProps>
 		if (hasActive) {
 			return CONTEXT_WINDOW_PRESETS
 		}
-		return [
-			...CONTEXT_WINDOW_PRESETS,
-			{ value: activeContextWindow, label: formatCtxLabel(activeContextWindow) },
-		].sort((a, b) => a.value - b.value)
+		return [...CONTEXT_WINDOW_PRESETS, { value: activeContextWindow, label: formatCtxLabel(activeContextWindow) }].sort(
+			(a, b) => a.value - b.value,
+		)
 	}, [activeContextWindow])
 
 	const commitForTargetModes = useCallback(
@@ -637,17 +633,9 @@ export const QuickModelContextControls: React.FC<QuickModelContextControlsProps>
 				await commitForTargetModes(nextModelId, nextOverrides)
 
 				if (isOpenAiCompat) {
-					await handleModeFieldChange(
-						{ plan: "planModeOpenAiModelId", act: "actModeOpenAiModelId" },
-						nextModelId,
-						mode,
-					)
+					await handleModeFieldChange({ plan: "planModeOpenAiModelId", act: "actModeOpenAiModelId" }, nextModelId, mode)
 				} else if (isOllama) {
-					await handleModeFieldChange(
-						{ plan: "planModeOllamaModelId", act: "actModeOllamaModelId" },
-						nextModelId,
-						mode,
-					)
+					await handleModeFieldChange({ plan: "planModeOllamaModelId", act: "actModeOllamaModelId" }, nextModelId, mode)
 				} else if (isLmStudio) {
 					await handleModeFieldChange(
 						{ plan: "planModeLmStudioModelId", act: "actModeLmStudioModelId" },
@@ -655,11 +643,7 @@ export const QuickModelContextControls: React.FC<QuickModelContextControlsProps>
 						mode,
 					)
 				} else {
-					await handleModeFieldChange(
-						{ plan: "planModeApiModelId", act: "actModeApiModelId" },
-						nextModelId,
-						mode,
-					)
+					await handleModeFieldChange({ plan: "planModeApiModelId", act: "actModeApiModelId" }, nextModelId, mode)
 				}
 			} catch (err) {
 				pendingModelCtxSyncRef.current = null
@@ -820,7 +804,8 @@ export const QuickModelContextControls: React.FC<QuickModelContextControlsProps>
 					{/* Inline Context Window Select */}
 					<Tooltip>
 						<TooltipContent side="top">
-							Context Window attiva: {activeContextWindow.toLocaleString()} token ({formatCtxLabel(activeContextWindow)})
+							Context Window attiva: {activeContextWindow.toLocaleString()} token (
+							{formatCtxLabel(activeContextWindow)})
 							{isGeneratingOrThinking ? " — non modificabile durante la generazione" : ""}
 						</TooltipContent>
 						<TooltipTrigger asChild>
@@ -927,7 +912,8 @@ export const QuickModelContextControls: React.FC<QuickModelContextControlsProps>
 								</div>
 							)}
 							<div className="text-[10.5px] opacity-70">
-								Clicca per {orchestratorState.enabled ? "disattivare" : "attivare"} la supervisione automatica di Prompt, Plan, Act e l&apos;avvio autonomo dei task successivi.
+								Clicca per {orchestratorState.enabled ? "disattivare" : "attivare"} la supervisione automatica di
+								Prompt, Plan, Act e l&apos;avvio autonomo dei task successivi.
 							</div>
 						</TooltipContent>
 						<TooltipTrigger asChild>
