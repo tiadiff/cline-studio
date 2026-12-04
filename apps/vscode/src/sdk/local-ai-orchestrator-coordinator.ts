@@ -127,6 +127,7 @@ export interface LocalAiOrchestratorOptions {
 
 export const ORCHESTRATOR_MODEL_PRIORITY: readonly string[] = [
 	"TwIL-8B-Q4_K_M-Reasoning-96K-80toks",
+	"Qwen4-35B-A3B-UD-IQ3_XXS-VL-96K-45toks",
 	"Qwen3.6-27B-A3B-Q2_K_L-VL-CoderX-48K-115toks",
 	"Qwen3.6-27B-A3B-Q2_K_L-VL-CoderX-256K-80toks",
 	"Qwen3.6-35B-A3B-Q4_K_M-VL-Coding-42K-60toks",
