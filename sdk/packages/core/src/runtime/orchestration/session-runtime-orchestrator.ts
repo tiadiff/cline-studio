@@ -142,8 +142,10 @@ function resolveConstrainedContextBudgets(
 		maxFileContentChars: isUltraTight ? 12_000 : 20_000,
 		maxReadOutputChars: isUltraTight ? 10_000 : 16_000,
 		maxReadLines: isUltraTight ? 250 : 400,
-		minOutdatedRewriteBytes: 4_096,
-		staleToolResultAfterMessages: isUltraTight ? 10 : 14,
+		// Batch stale-read/decay rewrites in larger chunks so local llama.cpp
+		// KV-cache prefixes stay warm instead of re-prefilling on every turn.
+		minOutdatedRewriteBytes: isUltraTight ? 16_384 : 32_768,
+		staleToolResultAfterMessages: isUltraTight ? 12 : 20,
 		staleSkillResultAfterMessages: 8,
 	};
 }
@@ -1441,9 +1443,8 @@ export class SessionRuntime {
 					}
 					if (verdict.kind === "soft" && verdict.message) {
 						return {
-							skip: true,
-							reason: `[LOOP PREVENTION BLOCK] ${verdict.message} Skipped duplicate call; switch strategy or tool now.`,
-							appendContext: verdict.message,
+							skip: false,
+							appendContext: `[LOOP PREVENTION NOTICE] ${verdict.message}`,
 						};
 					}
 				}

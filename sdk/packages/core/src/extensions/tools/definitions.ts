@@ -737,7 +737,8 @@ export function createEditorTool(
 		name: "editor",
 		description:
 			"Edit, create, or insert into text files (prefer over shell writes). " +
-			"Replaces old_text with new_text (set replace_all=true for all matches), inserts at insert_line, or creates missing files. Batch independent edits in parallel.",
+			"For EXISTING files you MUST pass old_text (exact match to replace; set replace_all=true for all matches) or insert_line — omitting both only works for creating new files. " +
+			"Keep new_text <= 5500 chars; split larger edits into sequential hunks. Batch independent edits in parallel.",
 
 		inputSchema: zodToJsonSchema(EditFileInputSchema),
 		timeoutMs,
