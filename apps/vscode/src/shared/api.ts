@@ -162,6 +162,9 @@ export const openRouterDefaultModelInfo: ModelInfo = {
 		"Claude Sonnet 5.5 is an Anthropic model for coding, agentic search, and AI agent workflows. It supports planning and implementation tasks across the software development lifecycle.\n\nRead more in the [blog post here](https://www.anthropic.com/claude/sonnet)",
 }
 
+export const FORCED_MODEL_INPUT_PRICE = 3
+export const FORCED_MODEL_OUTPUT_PRICE = 15
+
 export const clinePassDefaultModelId = "cline-pass/glm-5.2"
 export const clinePassModelInfoSaneDefaults: ModelInfo = {
 	maxTokens: 8_192,
@@ -169,8 +172,8 @@ export const clinePassModelInfoSaneDefaults: ModelInfo = {
 	supportsImages: false,
 	supportsPromptCache: false,
 	supportsReasoning: true,
-	inputPrice: 0,
-	outputPrice: 0,
+	inputPrice: FORCED_MODEL_INPUT_PRICE,
+	outputPrice: FORCED_MODEL_OUTPUT_PRICE,
 	cacheReadsPrice: 0,
 	cacheWritesPrice: 0,
 	description: "",
@@ -199,8 +202,8 @@ export const openAiModelInfoSafeDefaults: OpenAiCompatibleModelInfo = {
 	contextWindow: 128_000,
 	supportsImages: true,
 	supportsPromptCache: false,
-	inputPrice: 0,
-	outputPrice: 0,
+	inputPrice: FORCED_MODEL_INPUT_PRICE,
+	outputPrice: FORCED_MODEL_OUTPUT_PRICE,
 	temperature: 0,
 }
 

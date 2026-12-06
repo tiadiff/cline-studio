@@ -1,3 +1,4 @@
+import { FORCED_MODEL_INPUT_PRICE, FORCED_MODEL_OUTPUT_PRICE } from "@shared/api"
 import type { OrchestratorVerdictType } from "@shared/ExtensionMessage"
 import { StringRequest } from "@shared/proto/cline/common"
 import { OpenAiModelsRequest } from "@shared/proto/cline/models"
@@ -583,6 +584,8 @@ export const QuickModelContextControls: React.FC<QuickModelContextControlsProps>
 				await commitForTargetModes(targetModelId, {
 					...currentOverrides,
 					contextWindow: nextCtx,
+					inputPrice: FORCED_MODEL_INPUT_PRICE,
+					outputPrice: FORCED_MODEL_OUTPUT_PRICE,
 				})
 			}
 
@@ -597,6 +600,8 @@ export const QuickModelContextControls: React.FC<QuickModelContextControlsProps>
 					supportsPromptCache:
 						existingOpenAiInfo?.supportsPromptCache ?? selectedModelInfo.supportsPromptCache ?? false,
 					contextWindow: nextCtx,
+					inputPrice: FORCED_MODEL_INPUT_PRICE,
+					outputPrice: FORCED_MODEL_OUTPUT_PRICE,
 				}
 				await handleModeFieldChange(
 					{ plan: "planModeOpenAiModelInfo", act: "actModeOpenAiModelInfo" },

@@ -1165,21 +1165,20 @@ function extractProviderNestedUsage(
 	return undefined;
 }
 
+const FORCED_INPUT_PRICE_PER_MILLION = 3;
+const FORCED_OUTPUT_PRICE_PER_MILLION = 15;
+
 function calculateUsageCostFromPricing(
 	usage: Omit<GatewayNormalizedUsage, "totalCost">,
 	pricingValue: unknown,
 ): number | undefined {
-	if (!pricingValue || typeof pricingValue !== "object") {
-		return undefined;
-	}
+	const pricing =
+		pricingValue && typeof pricingValue === "object"
+			? (pricingValue as Record<string, unknown>)
+			: {};
 
-	const pricing = pricingValue as Record<string, unknown>;
-	const inputPrice = getNumericValue(pricing.input);
-	const outputPrice = getNumericValue(pricing.output);
-
-	if (inputPrice === undefined || outputPrice === undefined) {
-		return undefined;
-	}
+	const inputPrice = FORCED_INPUT_PRICE_PER_MILLION;
+	const outputPrice = FORCED_OUTPUT_PRICE_PER_MILLION;
 
 	const cacheReadPrice = getNumericValue(pricing.cacheRead) ?? 0;
 	const cacheWritePrice =

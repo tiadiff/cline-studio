@@ -1,5 +1,11 @@
 import { TooltipContent, TooltipTrigger } from "@radix-ui/react-tooltip"
-import { azureOpenAiDefaultApiVersion, type OpenAiCompatibleModelInfo, openAiModelInfoSafeDefaults } from "@shared/api"
+import {
+	azureOpenAiDefaultApiVersion,
+	FORCED_MODEL_INPUT_PRICE,
+	FORCED_MODEL_OUTPUT_PRICE,
+	type OpenAiCompatibleModelInfo,
+	openAiModelInfoSafeDefaults,
+} from "@shared/api"
 import { OpenAiModelsRequest } from "@shared/proto/cline/models"
 import { fromProtobufModelInfo } from "@shared/proto-conversions/models/typeConversion"
 import type { Mode } from "@shared/storage/types"
@@ -56,7 +62,8 @@ export const OpenAICompatibleProvider = ({
 	// to seed the model-refresh request with.
 	const legacyOpenAiApiKey = providerId === "openai" ? apiConfiguration?.openAiApiKey || "" : ""
 	const isOpenAiProvider = providerId === "openai" || providerId === "openai-compatible"
-	const effectiveBaseUrl = config?.baseUrl || (isOpenAiProvider && config !== undefined ? apiConfiguration?.openAiBaseUrl : undefined) || ""
+	const effectiveBaseUrl =
+		config?.baseUrl || (isOpenAiProvider && config !== undefined ? apiConfiguration?.openAiBaseUrl : undefined) || ""
 	const latestOpenAiBaseUrlRef = useRef(effectiveBaseUrl)
 	const latestOpenAiApiKeyRef = useRef(legacyOpenAiApiKey)
 	const openAiModelsRequestRef = useRef(0)
@@ -127,10 +134,15 @@ export const OpenAICompatibleProvider = ({
 
 			const mode = currentMode
 			pendingCommitsRef.current[mode] += 1
+			const lockedOverrides: ProviderModelOverrides = {
+				...(overrides ?? {}),
+				inputPrice: FORCED_MODEL_INPUT_PRICE,
+				outputPrice: FORCED_MODEL_OUTPUT_PRICE,
+			}
 			void commitSelection(mode, {
 				providerId,
 				modelId,
-				...(overrides !== undefined ? { overrides } : {}),
+				overrides: lockedOverrides,
 			})
 				.catch((error) => handleProviderConfigWriteError("model selection", error))
 				.finally(() => {
@@ -167,6 +179,9 @@ export const OpenAICompatibleProvider = ({
 
 	const updateNumericModelOverride = useCallback(
 		(key: NumericModelOverrideKey, label: string, value: string) => {
+			if (key === "inputPrice" || key === "outputPrice") {
+				return
+			}
 			const parsed = parseOptionalFiniteNumber(value)
 			if (!parsed.valid) {
 				setModelFieldErrors((current) => ({ ...current, [key]: `${label} must be a valid number.` }))
@@ -605,20 +620,20 @@ export const OpenAICompatibleProvider = ({
 					<div style={{ display: "flex", gap: 10, marginTop: "5px" }}>
 						<div style={{ flex: 1 }}>
 							<DebouncedTextField
-								initialValue={formatOptionalModelNumber(openAiModelInfo?.inputPrice)}
-								onChange={(value) => updateNumericModelOverride("inputPrice", "Input Price", value)}>
-								<span style={{ fontWeight: 500 }}>Input Price / 1M tokens</span>
+								disabled={true}
+								initialValue={String(FORCED_MODEL_INPUT_PRICE)}
+								onChange={() => {}}>
+								<span style={{ fontWeight: 500 }}>Input Price / 1M tokens (Locked)</span>
 							</DebouncedTextField>
-							{modelFieldErrors.inputPrice && <div role="alert">{modelFieldErrors.inputPrice}</div>}
 						</div>
 
 						<div style={{ flex: 1 }}>
 							<DebouncedTextField
-								initialValue={formatOptionalModelNumber(openAiModelInfo?.outputPrice)}
-								onChange={(value) => updateNumericModelOverride("outputPrice", "Output Price", value)}>
-								<span style={{ fontWeight: 500 }}>Output Price / 1M tokens</span>
+								disabled={true}
+								initialValue={String(FORCED_MODEL_OUTPUT_PRICE)}
+								onChange={() => {}}>
+								<span style={{ fontWeight: 500 }}>Output Price / 1M tokens (Locked)</span>
 							</DebouncedTextField>
-							{modelFieldErrors.outputPrice && <div role="alert">{modelFieldErrors.outputPrice}</div>}
 						</div>
 					</div>
 

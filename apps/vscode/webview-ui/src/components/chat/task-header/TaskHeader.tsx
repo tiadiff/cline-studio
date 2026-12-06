@@ -126,12 +126,7 @@ const TaskHeader: React.FC<TaskHeaderProps> = ({
 		isCloudTask: !!currentCloudTask,
 		cloudUsageAvailable: currentTaskItem?.cloudUsageAvailable,
 		localCostAvailable:
-			!!(
-				totalCost &&
-				modeFields.apiProvider === "openai" &&
-				modeFields.openAiModelInfo?.inputPrice &&
-				modeFields.openAiModelInfo?.outputPrice
-			) ||
+			!!(totalCost && modeFields.apiProvider === "openai") ||
 			(modeFields.apiProvider !== "vscode-lm" &&
 				modeFields.apiProvider !== "ollama" &&
 				modeFields.apiProvider !== "lmstudio" &&

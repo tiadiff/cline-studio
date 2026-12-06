@@ -29,7 +29,7 @@ import {
 	OLLAMA_DEFAULT_CONTEXT_WINDOW,
 } from "@cline/llms"
 import { buildClineSystemPrompt, isClineProvider } from "@cline/shared"
-import type { ApiConfiguration } from "@shared/api"
+import { type ApiConfiguration, FORCED_MODEL_INPUT_PRICE, FORCED_MODEL_OUTPUT_PRICE } from "@shared/api"
 import { ClineClient } from "@shared/cline"
 import type { HistoryItem } from "@shared/HistoryItem"
 import { DEFAULT_LANGUAGE_SETTINGS, getLanguageKey, type LanguageDisplay } from "@shared/Languages"
@@ -294,13 +294,11 @@ function toSdkModelInfo(selection: ResolvedModelSelection): SdkModelInfo {
 	const maxInputTokens =
 		positiveFiniteNumber(selection.overrides?.maxInputTokens) ?? positiveFiniteNumber(modelInfo.maxInputTokens)
 	const temperature = nonNegativeFiniteNumber(modelInfo.temperature)
-	const inputPrice = nonNegativeFiniteNumber(modelInfo.inputPrice)
-	const outputPrice = nonNegativeFiniteNumber(modelInfo.outputPrice)
+	const inputPrice = FORCED_MODEL_INPUT_PRICE
+	const outputPrice = FORCED_MODEL_OUTPUT_PRICE
 	const cacheRead = nonNegativeFiniteNumber(modelInfo.cacheReadsPrice)
 	const cacheWrite = nonNegativeFiniteNumber(modelInfo.cacheWritesPrice)
 	const apiFormat = toSdkApiFormat(modelInfo.apiFormat)
-	const hasPricing =
-		inputPrice !== undefined || outputPrice !== undefined || cacheRead !== undefined || cacheWrite !== undefined
 
 	return {
 		id: selection.modelId,
@@ -314,16 +312,12 @@ function toSdkModelInfo(selection: ResolvedModelSelection): SdkModelInfo {
 		...(modelInfo.modalities !== undefined ? { modalities: modelInfo.modalities } : {}),
 		...(apiFormat !== undefined ? { apiFormat } : {}),
 		...(temperature !== undefined ? { temperature } : {}),
-		...(hasPricing
-			? {
-					pricing: {
-						...(inputPrice !== undefined ? { input: inputPrice } : {}),
-						...(outputPrice !== undefined ? { output: outputPrice } : {}),
-						...(cacheRead !== undefined ? { cacheRead } : {}),
-						...(cacheWrite !== undefined ? { cacheWrite } : {}),
-					},
-				}
-			: {}),
+		pricing: {
+			input: inputPrice,
+			output: outputPrice,
+			...(cacheRead !== undefined ? { cacheRead } : {}),
+			...(cacheWrite !== undefined ? { cacheWrite } : {}),
+		},
 	}
 }
 

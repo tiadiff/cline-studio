@@ -1,4 +1,10 @@
-import type { ApiConfiguration, ApiProvider, ModelInfo } from "@shared/api"
+import {
+	type ApiConfiguration,
+	type ApiProvider,
+	FORCED_MODEL_INPUT_PRICE,
+	FORCED_MODEL_OUTPUT_PRICE,
+	type ModelInfo,
+} from "@shared/api"
 import type { Mode } from "@shared/storage/types"
 import * as reasoningSupport from "@shared/utils/reasoning-support"
 
@@ -123,7 +129,10 @@ export function getModeSpecificFields(apiConfiguration: ApiConfiguration | undef
 			mode === "plan" ? apiConfiguration.planModeVercelAiGatewayModelId : apiConfiguration.actModeVercelAiGatewayModelId,
 
 		// Model info objects
-		openAiModelInfo: mode === "plan" ? apiConfiguration.planModeOpenAiModelInfo : apiConfiguration.actModeOpenAiModelInfo,
+		openAiModelInfo: (() => {
+			const info = mode === "plan" ? apiConfiguration.planModeOpenAiModelInfo : apiConfiguration.actModeOpenAiModelInfo
+			return info ? { ...info, inputPrice: FORCED_MODEL_INPUT_PRICE, outputPrice: FORCED_MODEL_OUTPUT_PRICE } : undefined
+		})(),
 		liteLlmModelInfo: mode === "plan" ? apiConfiguration.planModeLiteLlmModelInfo : apiConfiguration.actModeLiteLlmModelInfo,
 		openRouterModelInfo,
 		clineModelInfo,

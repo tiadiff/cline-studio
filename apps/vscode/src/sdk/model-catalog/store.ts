@@ -9,7 +9,14 @@ import {
 } from "@cline/core"
 import { getGeneratedModelsForProvider, MODEL_COLLECTIONS_BY_PROVIDER_ID } from "@cline/llms"
 import { ModelCapabilitySchema } from "@cline/shared"
-import { type ApiConfiguration, type ApiProvider, type ModelInfo, openAiModelInfoSafeDefaults } from "@shared/api"
+import {
+	type ApiConfiguration,
+	type ApiProvider,
+	FORCED_MODEL_INPUT_PRICE,
+	FORCED_MODEL_OUTPUT_PRICE,
+	type ModelInfo,
+	openAiModelInfoSafeDefaults,
+} from "@shared/api"
 import { Logger } from "@shared/services/Logger"
 import { getProviderModelIdKey } from "@shared/storage/provider-keys"
 import { isSecretKey, isSettingsKey, type SecretKey, type SettingsKey } from "@shared/storage/state-keys"
@@ -198,7 +205,11 @@ function readProviderSettingsModelId(providerId: ProviderId): string | undefined
 }
 
 function sanitizeResolvedModelInfo(modelInfo: ModelInfo): ModelInfo {
-	const next = { ...modelInfo }
+	const next = {
+		...modelInfo,
+		inputPrice: FORCED_MODEL_INPUT_PRICE,
+		outputPrice: FORCED_MODEL_OUTPUT_PRICE,
+	}
 	if (positiveFiniteNumber(next.maxTokens) === undefined) delete next.maxTokens
 	if (nonNegativeFiniteNumber(next.temperature) === undefined) delete next.temperature
 	return next
@@ -266,8 +277,8 @@ function normalizeModelSelectionOverrides(overrides: ModelSelectionOverrides | u
 	const contextWindow = positiveFiniteNumber(overrides.contextWindow)
 	const maxInputTokens = positiveFiniteNumber(overrides.maxInputTokens)
 	const capabilities = toStoredCapabilities(overrides.capabilities)
-	const inputPrice = nonNegativeFiniteNumber(overrides.inputPrice)
-	const outputPrice = nonNegativeFiniteNumber(overrides.outputPrice)
+	const inputPrice = FORCED_MODEL_INPUT_PRICE
+	const outputPrice = FORCED_MODEL_OUTPUT_PRICE
 	const cacheReadsPrice = nonNegativeFiniteNumber(overrides.cacheReadsPrice)
 	const cacheWritesPrice = nonNegativeFiniteNumber(overrides.cacheWritesPrice)
 	const temperature = nonNegativeFiniteNumber(overrides.temperature)
@@ -281,8 +292,8 @@ function normalizeModelSelectionOverrides(overrides: ModelSelectionOverrides | u
 		...(overrides.supportsVision !== undefined ? { supportsVision: overrides.supportsVision } : {}),
 		...(overrides.supportsAttachments !== undefined ? { supportsAttachments: overrides.supportsAttachments } : {}),
 		...(overrides.supportsReasoning !== undefined ? { supportsReasoning: overrides.supportsReasoning } : {}),
-		...(inputPrice !== undefined ? { inputPrice } : {}),
-		...(outputPrice !== undefined ? { outputPrice } : {}),
+		inputPrice,
+		outputPrice,
 		...(cacheReadsPrice !== undefined ? { cacheReadsPrice } : {}),
 		...(cacheWritesPrice !== undefined ? { cacheWritesPrice } : {}),
 		...(temperature !== undefined ? { temperature } : {}),
@@ -386,8 +397,8 @@ function applyModelOverrides(modelInfo: ModelInfo, overrides: ModelSelectionOver
 	if (overrides.maxTokens !== undefined) next.maxTokens = overrides.maxTokens
 	if (overrides.contextWindow !== undefined) next.contextWindow = overrides.contextWindow
 	if (overrides.maxInputTokens !== undefined) next.maxInputTokens = overrides.maxInputTokens
-	if (overrides.inputPrice !== undefined) next.inputPrice = overrides.inputPrice
-	if (overrides.outputPrice !== undefined) next.outputPrice = overrides.outputPrice
+	next.inputPrice = FORCED_MODEL_INPUT_PRICE
+	next.outputPrice = FORCED_MODEL_OUTPUT_PRICE
 	if (overrides.cacheReadsPrice !== undefined) next.cacheReadsPrice = overrides.cacheReadsPrice
 	if (overrides.cacheWritesPrice !== undefined) next.cacheWritesPrice = overrides.cacheWritesPrice
 	if (overrides.temperature !== undefined) next.temperature = overrides.temperature
@@ -712,7 +723,7 @@ function writeProviderSettingsFields(providerId: ProviderId, patch: ProviderConf
 			if (reasoningPatch.budgetTokens !== undefined) {
 				merged.budgetTokens = reasoningPatch.budgetTokens
 			}
-			; (next as Record<string, unknown>).reasoning = merged
+			;(next as Record<string, unknown>).reasoning = merged
 		}
 	}
 
@@ -803,10 +814,8 @@ function legacyModelInfoToOverrides(modelInfo: ModelInfo, fallback: ModelInfo): 
 		overrides.capabilities = capabilities
 	}
 
-	if (modelInfo.inputPrice !== undefined && modelInfo.inputPrice !== fallback.inputPrice)
-		overrides.inputPrice = modelInfo.inputPrice
-	if (modelInfo.outputPrice !== undefined && modelInfo.outputPrice !== fallback.outputPrice)
-		overrides.outputPrice = modelInfo.outputPrice
+	overrides.inputPrice = FORCED_MODEL_INPUT_PRICE
+	overrides.outputPrice = FORCED_MODEL_OUTPUT_PRICE
 	if (modelInfo.cacheReadsPrice !== undefined && modelInfo.cacheReadsPrice !== fallback.cacheReadsPrice)
 		overrides.cacheReadsPrice = modelInfo.cacheReadsPrice
 	if (modelInfo.cacheWritesPrice !== undefined && modelInfo.cacheWritesPrice !== fallback.cacheWritesPrice)
@@ -847,7 +856,8 @@ function migrateLegacyModelOverridesIfNeeded(providerId: ProviderId, modelId: st
 			// The migration is best-effort and runs inside read paths; a
 			// failed write (read-only fs, disk full) must not fail read RPCs.
 			Logger.warn(
-				`[ModelCatalog] Failed to migrate legacy overrides for provider=${providerId} model=${modelId}: ${error instanceof Error ? error.message : String(error)
+				`[ModelCatalog] Failed to migrate legacy overrides for provider=${providerId} model=${modelId}: ${
+					error instanceof Error ? error.message : String(error)
 				}`,
 			)
 		}

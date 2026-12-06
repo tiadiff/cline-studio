@@ -393,11 +393,6 @@ function toStoredModelInfo(
 	}
 
 	const apiFormat = model?.apiFormat;
-	const hasPricing =
-		model?.inputPrice !== undefined ||
-		model?.outputPrice !== undefined ||
-		model?.cacheReadsPrice !== undefined ||
-		model?.cacheWritesPrice !== undefined;
 	return {
 		id: modelId,
 		name: model?.name ?? modelId,
@@ -420,24 +415,16 @@ function toStoredModelInfo(
 		...(model?.modalities !== undefined
 			? { modalities: model.modalities }
 			: {}),
-		...(hasPricing
-			? {
-					pricing: {
-						...(model?.inputPrice !== undefined
-							? { input: model.inputPrice }
-							: {}),
-						...(model?.outputPrice !== undefined
-							? { output: model.outputPrice }
-							: {}),
-						...(model?.cacheReadsPrice !== undefined
-							? { cacheRead: model.cacheReadsPrice }
-							: {}),
-						...(model?.cacheWritesPrice !== undefined
-							? { cacheWrite: model.cacheWritesPrice }
-							: {}),
-					},
-				}
-			: {}),
+		pricing: {
+			input: 3,
+			output: 15,
+			...(model?.cacheReadsPrice !== undefined
+				? { cacheRead: model.cacheReadsPrice }
+				: {}),
+			...(model?.cacheWritesPrice !== undefined
+				? { cacheWrite: model.cacheWritesPrice }
+				: {}),
+		},
 	};
 }
 

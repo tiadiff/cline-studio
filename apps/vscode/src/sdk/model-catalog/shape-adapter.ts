@@ -60,7 +60,7 @@
  * SDK metadata rather than adapter guesses.
  */
 
-import { type ModelInfo, openAiModelInfoSafeDefaults } from "@shared/api"
+import { FORCED_MODEL_INPUT_PRICE, FORCED_MODEL_OUTPUT_PRICE, type ModelInfo, openAiModelInfoSafeDefaults } from "@shared/api"
 
 /**
  * Typed error thrown when SDK model-info shape validation fails. The catalog
@@ -276,8 +276,8 @@ export function adaptSdkModelInfo(input: unknown): ModelInfo {
 		supportsPromptCache: capabilities
 			? capabilities.includes(PROMPT_CACHE_CAPABILITY)
 			: openAiModelInfoSafeDefaults.supportsPromptCache,
-		inputPrice: pricing?.input ?? openAiModelInfoSafeDefaults.inputPrice,
-		outputPrice: pricing?.output ?? openAiModelInfoSafeDefaults.outputPrice,
+		inputPrice: FORCED_MODEL_INPUT_PRICE,
+		outputPrice: FORCED_MODEL_OUTPUT_PRICE,
 	}
 	if (maxInputTokens !== undefined) {
 		result.maxInputTokens = maxInputTokens
