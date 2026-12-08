@@ -248,11 +248,11 @@ export interface LoopCheckResult {
 	customMessage?: string;
 }
 
-const RECENT_CALL_WINDOW = 8;
-const WEB_URL_SOFT_LIMIT = 3;
-const WEB_URL_HARD_LIMIT = 4;
-const WEB_RESEARCH_SOFT_LIMIT = 8;
-const WEB_RESEARCH_HARD_LIMIT = 12;
+const RECENT_CALL_WINDOW = 16;
+const WEB_URL_SOFT_LIMIT = 6;
+const WEB_URL_HARD_LIMIT = 10;
+const WEB_RESEARCH_SOFT_LIMIT = 16;
+const WEB_RESEARCH_HARD_LIMIT = 24;
 
 function isWebUrlNormalizedSig(normSig: string): boolean {
 	return normSig.startsWith("web_url:") || normSig.startsWith("web_urls:");
@@ -410,8 +410,8 @@ export interface LoopDetectionCall {
 }
 
 const DEFAULT_CONFIG: LoopDetectionConfig = {
-	softThreshold: 5,
-	hardThreshold: 7,
+	softThreshold: 10,
+	hardThreshold: 16,
 };
 
 /**
