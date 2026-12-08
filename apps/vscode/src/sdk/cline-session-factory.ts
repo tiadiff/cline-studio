@@ -1197,8 +1197,8 @@ export async function buildSessionConfig(input: SessionConfigInput): Promise<Cor
 		mode: mode === "plan" ? "plan" : "act",
 		execution: {
 			loopDetection: {
-				softThreshold: 3,
-				hardThreshold: 5,
+				softThreshold: 7,
+				hardThreshold: 10,
 			},
 		},
 		...reasoningConfig,
