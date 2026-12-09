@@ -608,9 +608,9 @@ export const OpenAICompatibleProvider = ({
 
 						<div style={{ flex: 1 }}>
 							<DebouncedTextField
-								initialValue={formatOptionalModelNumber(openAiModelInfo?.maxTokens)}
+								initialValue={formatOptionalModelNumber(openAiModelInfo?.maxTokens ?? 65536)}
 								onChange={(value) => updateNumericModelOverride("maxTokens", "Max Output Tokens", value)}
-								placeholder="not set">
+								placeholder="65536">
 								<span style={{ fontWeight: 500 }}>Max Output Tokens</span>
 							</DebouncedTextField>
 							{modelFieldErrors.maxTokens && <div role="alert">{modelFieldErrors.maxTokens}</div>}
