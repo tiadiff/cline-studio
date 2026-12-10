@@ -165,6 +165,12 @@ export const QuickModelContextControls: React.FC<QuickModelContextControlsProps>
 	const [dynamicModels, setDynamicModels] = useState<string[]>([])
 	const [isRefreshing, setIsRefreshing] = useState(false)
 	const [optimisticCtx, setOptimisticCtx] = useState<{ key: string; value: number } | null>(null)
+	const [runtimeContextCheck, setRuntimeContextCheck] = useState<{
+		modelId: string
+		status: "ok" | "mismatch" | "unavailable"
+		configuredContext: number
+		runtimeContext: number | null
+	} | null>(null)
 
 	const fetchSeqRef = useRef(0)
 	const lastFetchAtRef = useRef(0)
@@ -178,6 +184,38 @@ export const QuickModelContextControls: React.FC<QuickModelContextControlsProps>
 	const pendingModelCtxSyncRef = useRef<{ modelId: string; mode: Mode; ctx: number } | null>(null)
 	const autoSyncedModelKeyRef = useRef<string>("")
 	const reconciledStaleKeyRef = useRef<string>("")
+
+	useEffect(() => {
+		if (!selectedModelId || !isLocalEndpointUrl(apiConfiguration?.openAiBaseUrl ?? "")) {
+			setRuntimeContextCheck(null)
+			return
+		}
+		let cancelled = false
+		const check = async () => {
+			try {
+				const response = await fetch(
+					`http://127.0.0.1:8080/_localai/context?model=${encodeURIComponent(selectedModelId)}`,
+				)
+				if (!response.ok) throw new Error("Gateway context probe failed")
+				const result = await response.json()
+				if (!cancelled) setRuntimeContextCheck({ ...result, modelId: selectedModelId })
+			} catch {
+				if (!cancelled)
+					setRuntimeContextCheck({
+						modelId: selectedModelId,
+						status: "unavailable",
+						configuredContext: selectedModelInfo?.contextWindow ?? 0,
+						runtimeContext: null,
+					})
+			}
+		}
+		void check()
+		const timer = window.setInterval(() => void check(), 5 * 60_000)
+		return () => {
+			cancelled = true
+			window.clearInterval(timer)
+		}
+	}, [selectedModelId, selectedModelInfo?.contextWindow, apiConfiguration?.openAiBaseUrl])
 
 	const isStreamingTurn = useMemo(() => {
 		if (turnState !== undefined) {
@@ -971,6 +1009,35 @@ export const QuickModelContextControls: React.FC<QuickModelContextControlsProps>
 							</select>
 						</TooltipTrigger>
 					</Tooltip>
+					{runtimeContextCheck?.modelId === selectedModelId && (
+						<Tooltip>
+							<TooltipTrigger asChild>
+								<span
+									aria-live="polite"
+									className={cn(
+										"text-[10px] font-semibold whitespace-nowrap",
+										runtimeContextCheck.status === "ok"
+											? "text-emerald-400"
+											: runtimeContextCheck.status === "mismatch"
+												? "text-red-400"
+												: "text-amber-300",
+									)}>
+									{runtimeContextCheck.status === "ok"
+										? `● ${formatCtxLabel(runtimeContextCheck.runtimeContext ?? 0)} OK`
+										: runtimeContextCheck.status === "mismatch"
+											? `● ${formatCtxLabel(runtimeContextCheck.configuredContext)} ERR`
+											: `● ${runtimeContextCheck.configuredContext ? formatCtxLabel(runtimeContextCheck.configuredContext) : "CTX"} ?`}
+								</span>
+							</TooltipTrigger>
+							<TooltipContent side="top">
+								{runtimeContextCheck.status === "ok"
+									? `Contesto runtime verificato: ${runtimeContextCheck.runtimeContext} token`
+									: runtimeContextCheck.status === "mismatch"
+										? `Contesto non corrispondente: profilo ${runtimeContextCheck.configuredContext}, runtime ${runtimeContextCheck.runtimeContext ?? "n/d"}`
+										: `Contesto runtime non esposto dal server; profilo ${runtimeContextCheck.configuredContext || "non disponibile"}`}
+							</TooltipContent>
+						</Tooltip>
+					)}
 
 					{/* Inline Thinking / Reasoning Depth Select */}
 					<Tooltip>

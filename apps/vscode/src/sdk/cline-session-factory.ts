@@ -240,6 +240,9 @@ function resolveOcaReasoningConfig(mode: Mode, apiConfig: ApiConfiguration | und
 }
 
 function resolveOpenAiCompatibleMaxTokens(config: ApiConfiguration | undefined, mode: Mode): number | undefined {
+	if (mode === "act" && config?.actModeOpenAiModelId?.trim().toLowerCase() === "qwen3.6-27b-a3b-q2_k_l-vl-coderx-256k-80toks") {
+		return 212144
+	}
 	const modelInfo = mode === "plan" ? config?.planModeOpenAiModelInfo : config?.actModeOpenAiModelInfo
 	return positiveFiniteNumber(modelInfo?.maxTokens)
 }
@@ -1029,6 +1032,9 @@ export async function buildSessionConfig(input: SessionConfigInput): Promise<Cor
 	const committedRuntimeModel = resolveCommittedRuntimeModel(providerId, mode, modelId)
 	const overriddenMaxTokens = committedRuntimeModel?.overrides?.maxTokens
 	const maxTokensPerTurn =
+		(mode === "act" && modelId.trim().toLowerCase() === "qwen3.6-27b-a3b-q2_k_l-vl-coderx-256k-80toks"
+			? 212144
+			: undefined) ??
 		positiveFiniteNumber(overriddenMaxTokens) ??
 		(providerId === "openai" ? resolveOpenAiCompatibleMaxTokens(apiConfig, mode) : undefined) ??
 		65536

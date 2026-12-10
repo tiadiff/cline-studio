@@ -3985,6 +3985,39 @@ export class LocalAiOrchestratorCoordinator {
 			pushLog(`VRAM ready (${formatDuration(vramCheckMs)}).`)
 		}
 
+		try {
+			const contextRes = await fetch(`${this.gatewayBaseUrl}/_localai/context?model=${encodeURIComponent(modelId)}`)
+			if (contextRes.ok) {
+				const context = (await contextRes.json()) as {
+					configuredContext: number
+					runtimeContext: number | null
+					status: "ok" | "mismatch" | "unavailable"
+				}
+				if (context.status === "ok") {
+					pushLog(
+						`🟢 CONTEXT OK: llama-server runtime ${context.runtimeContext} tokens matches configured ${context.configuredContext}.`,
+					)
+					onLiveUpdate(`🟢 Context verified: ${context.runtimeContext} tokens available in the loaded model.`)
+				} else if (context.status === "mismatch") {
+					pushLog(
+						`🔴 CONTEXT MISMATCH (configured ctx-size ${context.configuredContext}): runtime ${context.runtimeContext} tokens.`,
+					)
+					onLiveUpdate(
+						`🔴 Context mismatch: runtime ${context.runtimeContext}, configured ctx-size ${context.configuredContext}.`,
+					)
+				} else {
+					pushLog(
+						`🟡 CONTEXT UNVERIFIED (configured ctx-size ${context.configuredContext}): llama-server did not expose runtime context.`,
+					)
+					onLiveUpdate(`🟡 Runtime context unavailable; configured ctx-size is ${context.configuredContext} tokens.`)
+				}
+			} else {
+				pushLog("🟡 CONTEXT UNVERIFIED: gateway context check unavailable.")
+			}
+		} catch {
+			pushLog("🟡 CONTEXT UNVERIFIED: gateway context check unavailable.")
+		}
+
 		const llmStartMs = Date.now()
 		let firstTokenAtMs = 0
 		let reasoningAccumulated = ""
